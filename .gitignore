@@ -1,0 +1,12 @@
+# Rust / Tauri build output
+/src-tauri/target/
+/src-tauri/gen/
+
+# Local release artifacts
+/TysonSlurmViewer.exe
+/TysonSlurmViewer-v*.zip
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
+*.swp

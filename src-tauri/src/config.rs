@@ -1,0 +1,163 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub host: String,
+    pub user: String,
+    pub port: u16,
+    pub identity: String,
+    pub nodes: Vec<String>,
+    pub job_prefix: String,
+    pub log_lines: usize,
+    pub monitor: MonitorSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorSettings {
+    pub enabled: bool,
+    pub interval_minutes: u32,
+    pub nodes: Vec<String>,
+    pub job_prefix: String,
+    pub lookback_days: u32,
+    pub retention_days: u32,
+}
+
+impl Default for MonitorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_minutes: 20,
+            nodes: vec!["gpu4038".to_string(), "gpu4039".to_string()],
+            job_prefix: "tyson".to_string(),
+            lookback_days: 7,
+            retention_days: 30,
+        }
+    }
+}
+
+impl MonitorSettings {
+    pub fn normalize(&mut self) {
+        let defaults = MonitorSettings::default();
+        self.interval_minutes = self.interval_minutes.clamp(1, 1440);
+        let mut nodes = Vec::new();
+        for node in &self.nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                && !nodes.iter().any(|existing: &String| existing == trimmed)
+            {
+                nodes.push(trimmed.to_string());
+            }
+        }
+        if nodes.is_empty() {
+            nodes = defaults.nodes;
+        }
+        self.nodes = nodes;
+        self.job_prefix = self.job_prefix.trim().to_string();
+        self.lookback_days = self.lookback_days.clamp(1, 30);
+        self.retention_days = self.retention_days.clamp(1, 60);
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let user_profile = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        Self {
+            host: "logina.tongji.edu.cn".to_string(),
+            user: "tjfbb".to_string(),
+            port: 10022,
+            identity: format!("{user_profile}\\.ssh\\id_ed25519_tongji"),
+            nodes: vec!["gpu4038".to_string(), "gpu4039".to_string()],
+            job_prefix: String::new(),
+            log_lines: 600,
+            monitor: MonitorSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn config_path() -> PathBuf {
+        let base = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        base.join("TysonSlurmViewer").join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        let mut settings = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+            .unwrap_or_default();
+        settings.normalize();
+        settings
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录 {}：{e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| format!("配置序列化失败：{e}"))?;
+        fs::write(&path, text).map_err(|e| format!("无法保存配置 {}：{e}", path.display()))
+    }
+
+    pub fn normalize(&mut self) {
+        let defaults = Settings::default();
+        self.host = self.host.trim().to_string();
+        if self.host.is_empty() {
+            self.host = defaults.host;
+        }
+        self.user = self.user.trim().to_string();
+        if self.user.is_empty() {
+            self.user = defaults.user;
+        }
+        if self.port == 0 {
+            self.port = defaults.port;
+        }
+        self.identity = self.identity.trim().to_string();
+        if self.identity.is_empty() {
+            self.identity = defaults.identity;
+        }
+
+        let mut nodes = Vec::new();
+        for node in &self.nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty()
+                && !nodes.iter().any(|existing: &String| existing == trimmed)
+            {
+                nodes.push(trimmed.to_string());
+            }
+        }
+        if nodes.is_empty() {
+            nodes = defaults.nodes;
+        }
+        self.nodes = nodes;
+        self.job_prefix = self.job_prefix.trim().to_string();
+        self.log_lines = self.log_lines.clamp(50, 5000);
+        self.monitor.normalize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_prefix_means_all_jobs() {
+        let settings = Settings::default();
+        assert!(settings.job_prefix.is_empty());
+        let mut custom = Settings::default();
+        custom.job_prefix = "  tyson  ".to_string();
+        custom.normalize();
+        assert_eq!(custom.job_prefix, "tyson");
+    }
+}

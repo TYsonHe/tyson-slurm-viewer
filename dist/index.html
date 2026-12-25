@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tyson Slurm Viewer</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">TS</div>
+          <div>
+            <h1>Tyson Slurm Viewer</h1>
+            <p>同济 L40 节点与任务查看器</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <label class="auto-refresh">
+            <input type="checkbox" id="auto-refresh" />
+            <span>自动刷新 30s</span>
+          </label>
+          <button id="refresh-btn" class="btn btn-primary">刷新</button>
+          <button id="scheduler-btn" class="btn btn-scheduler">
+            <span id="scheduler-dot" class="status-dot neutral"></span>
+            定时提醒
+          </button>
+          <button id="settings-btn" class="btn">连接设置</button>
+        </div>
+      </header>
+
+      <section class="filters">
+        <div class="filter-group">
+          <label for="node-filter">节点</label>
+          <select id="node-filter"></select>
+        </div>
+        <div class="filter-group">
+          <label for="prefix-filter">任务名前缀（留空 = 全部）</label>
+          <input id="prefix-filter" type="text" placeholder="留空显示全部，例如 tyson" autocomplete="off" />
+        </div>
+        <div class="filter-group">
+          <label for="state-filter">状态</label>
+          <select id="state-filter">
+            <option value="all">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="pending">排队中</option>
+            <option value="completed">已完成</option>
+            <option value="failed">失败 / 取消</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="history-filter">历史范围</label>
+          <select id="history-filter">
+            <option value="active">仅活跃任务</option>
+            <option value="24h">近 24 小时</option>
+            <option value="7d">近 7 天</option>
+          </select>
+        </div>
+        <div class="status-line" id="status-line">
+          <span id="status-dot" class="status-dot busy"></span>
+          <span id="status-text">正在连接…</span>
+        </div>
+      </section>
+
+      <div id="error-banner" class="error-banner hidden"></div>
+
+      <main class="workspace">
+        <section class="list-pane">
+          <div class="section-head">
+            <h2>节点概览</h2>
+          </div>
+          <div id="node-cards" class="node-cards"></div>
+
+          <div class="section-head jobs-head">
+            <div class="jobs-title">
+              <h2>任务列表</h2>
+              <span id="job-counts" class="muted"></span>
+            </div>
+            <span id="node-hint" class="hint hidden">
+              当前节点筛选只显示已分配到该节点的任务；待调度任务在“全部节点”中查看。
+            </span>
+          </div>
+
+          <div class="table-wrap" id="table-wrap">
+            <table class="jobs-table">
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>任务号</th>
+                  <th>任务名</th>
+                  <th>节点</th>
+                  <th>GPU</th>
+                  <th>用时</th>
+                  <th>开始</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-body"></tbody>
+            </table>
+            <div id="empty-state" class="empty-state hidden">
+              <div class="empty-icon">⌕</div>
+              <strong>没有符合条件的任务</strong>
+              <span>可以切换节点、状态、历史范围，或清空任务名前缀。</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="detail-pane" id="detail-pane">
+          <div id="detail-empty" class="detail-empty">
+            <div class="detail-empty-icon">▤</div>
+            <strong>选择一个任务</strong>
+            <span>查看 Slurm 详情、输出日志和错误日志</span>
+          </div>
+          <div id="detail-content" class="detail-content hidden">
+            <div id="detail-header"></div>
+            <div id="detail-meta" class="meta-grid"></div>
+            <div class="tabs" id="detail-tabs">
+              <button class="tab-btn active" data-tab="output">输出日志</button>
+              <button class="tab-btn" data-tab="error">错误日志</button>
+              <button class="tab-btn" data-tab="raw">完整详情</button>
+            </div>
+            <div id="log-section" class="log-section"></div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" data-close-modal></div>
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>连接与节点设置</h2>
+          <button class="icon-btn" id="settings-close" aria-label="关闭">×</button>
+        </div>
+        <p class="modal-desc">通过本机 OpenSSH 密钥只读查询同济超算。</p>
+        <div class="form-grid">
+          <label for="setting-host">SSH 主机</label>
+          <input id="setting-host" type="text" autocomplete="off" />
+          <label for="setting-user">SSH 用户</label>
+          <input id="setting-user" type="text" autocomplete="off" />
+          <label for="setting-port">SSH 端口</label>
+          <input id="setting-port" type="number" min="1" max="65535" />
+          <label for="setting-identity">私钥路径</label>
+          <input id="setting-identity" type="text" autocomplete="off" />
+          <label>目标节点</label>
+          <div class="node-picker">
+            <div class="node-picker-toolbar">
+              <input id="setting-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
+              <span id="setting-node-summary" class="node-picker-summary">已选 0 个</span>
+            </div>
+            <div id="setting-node-list" class="node-check-list"></div>
+          </div>
+          <label for="setting-prefix">默认任务名前缀</label>
+          <input id="setting-prefix" type="text" placeholder="留空显示全部任务" autocomplete="off" />
+          <label for="setting-log-lines">读取日志行数</label>
+          <input id="setting-log-lines" type="number" min="50" max="5000" step="50" />
+        </div>
+        <p class="hint">目标节点从集群 GPU 节点列表中选择，可多选；任务名前缀留空表示显示所有任务。</p>
+        <div id="settings-error" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button id="settings-reset" class="btn">恢复默认</button>
+          <span class="spacer"></span>
+          <button id="settings-cancel" class="btn">取消</button>
+          <button id="settings-save" class="btn btn-primary">保存并刷新</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="scheduler-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" data-close-scheduler></div>
+      <div class="modal-card scheduler-card">
+        <div class="modal-head">
+          <h2>Windows 定时任务</h2>
+          <button class="icon-btn" id="scheduler-close" aria-label="关闭">×</button>
+        </div>
+        <p class="modal-desc">
+          由 Tyson Slurm Viewer 在后台用 Rust 定时检查 Slurm 任务并发送 Windows 通知；关闭窗口会隐藏到系统托盘继续运行。
+        </p>
+        <div id="scheduler-status-card" class="scheduler-status-card"></div>
+        <div class="scheduler-section">
+          <h3>检查设置</h3>
+          <div class="scheduler-form">
+            <label for="scheduler-interval">检查间隔</label>
+            <div class="interval-row">
+              <input id="scheduler-interval" type="number" min="1" max="1440" step="1" />
+              <span>分钟</span>
+              <div class="preset-buttons">
+                <button class="preset-btn" data-minutes="5">5</button>
+                <button class="preset-btn" data-minutes="10">10</button>
+                <button class="preset-btn" data-minutes="20">20</button>
+                <button class="preset-btn" data-minutes="30">30</button>
+                <button class="preset-btn" data-minutes="60">60</button>
+              </div>
+            </div>
+            <label>监控节点</label>
+            <div class="node-picker compact">
+              <div class="node-picker-toolbar">
+                <input id="scheduler-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
+                <span id="scheduler-node-summary" class="node-picker-summary">已选 0 个</span>
+              </div>
+              <div id="scheduler-node-list" class="node-check-list"></div>
+            </div>
+            <label for="scheduler-prefix">任务名前缀</label>
+            <input id="scheduler-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />
+          </div>
+          <p class="hint">检查间隔 1–1440 分钟。修改后点击“保存并应用”。</p>
+          <div class="scheduler-section-actions">
+            <button id="scheduler-apply" class="btn btn-primary">保存并应用</button>
+            <button id="scheduler-refresh" class="btn">刷新状态</button>
+          </div>
+        </div>
+        <div class="scheduler-actions">
+          <button id="scheduler-toggle" class="btn">暂停提醒</button>
+          <button id="scheduler-run" class="btn">立即检查</button>
+          <button id="scheduler-test" class="btn">发送测试通知</button>
+        </div>
+        <div id="scheduler-error" class="form-error hidden"></div>
+        <p class="hint">
+          Windows 10 / 11 系统；关闭窗口只隐藏到系统托盘，右键托盘图标选择“退出 Tyson Slurm Viewer”才会停止提醒。
+        </p>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

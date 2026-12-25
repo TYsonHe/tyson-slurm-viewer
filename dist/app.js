@@ -1,0 +1,1449 @@
+(() => {
+  "use strict";
+
+  const ALL_NODES = "全部节点";
+  const RUNNING_STATES = new Set([
+    "RUNNING",
+    "COMPLETING",
+    "CONFIGURING",
+    "STAGE_OUT",
+    "SIGNALING",
+    "SUSPENDED",
+    "RESIZING",
+    "STOPPED",
+  ]);
+  const TERMINAL_STATES = new Set([
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "TIMEOUT",
+    "OUT_OF_MEMORY",
+    "NODE_FAIL",
+    "PREEMPTED",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "REVOKED",
+    "SPECIAL_EXIT",
+  ]);
+  const DEFAULT_SETTINGS = {
+    host: "logina.tongji.edu.cn",
+    user: "tjfbb",
+    port: 10022,
+    identity: "",
+    nodes: ["gpu4038", "gpu4039"],
+    job_prefix: "",
+    log_lines: 600,
+    monitor: {
+      enabled: true,
+      interval_minutes: 20,
+      nodes: ["gpu4038", "gpu4039"],
+      job_prefix: "tyson",
+      lookback_days: 7,
+      retention_days: 30,
+    },
+  };
+
+  const state = {
+    settings: null,
+    snapshot: { nodes: [], jobs: [], fetched_at: "" },
+    selectedId: null,
+    details: null,
+    stdoutLog: null,
+    stderrLog: null,
+    logErrors: [],
+    candidates: [],
+    resolvedStdoutPath: "",
+    resolvedStderrPath: "",
+    logTab: "output",
+    nodeFilter: ALL_NODES,
+    stateFilter: "all",
+    historyRange: "active",
+    autoRefresh: false,
+    loadingSnapshot: false,
+    loadingDetail: false,
+    loadingLogs: false,
+    loadingCandidate: false,
+    logsLoaded: false,
+    error: "",
+    detailError: "",
+  };
+
+  let invoke = null;
+  let snapshotSeq = 0;
+  let detailSeq = 0;
+  let logSeq = 0;
+  let candidateSeq = 0;
+  let toastTimer = null;
+  let schedulerStatus = null;
+  let schedulerLoading = false;
+  let schedulerActionPending = false;
+  let schedulerError = "";
+  let schedulerDraftDirty = false;
+  let schedulerSelectedNodes = new Set();
+  let schedulerNodeQuery = "";
+  let settingsSelectedNodes = new Set();
+  let settingsNodeQuery = "";
+  let availableNodes = [];
+  let availableNodesLoading = false;
+  let availableNodesError = "";
+
+  const $id = (id) => document.getElementById(id);
+  const els = {};
+
+  function cacheElements() {
+    Object.assign(els, {
+      autoRefresh: $id("auto-refresh"),
+      refreshBtn: $id("refresh-btn"),
+      settingsBtn: $id("settings-btn"),
+      schedulerBtn: $id("scheduler-btn"),
+      schedulerDot: $id("scheduler-dot"),
+      nodeFilter: $id("node-filter"),
+      prefixFilter: $id("prefix-filter"),
+      stateFilter: $id("state-filter"),
+      historyFilter: $id("history-filter"),
+      statusDot: $id("status-dot"),
+      statusText: $id("status-text"),
+      errorBanner: $id("error-banner"),
+      nodeCards: $id("node-cards"),
+      jobCounts: $id("job-counts"),
+      nodeHint: $id("node-hint"),
+      jobsBody: $id("jobs-body"),
+      emptyState: $id("empty-state"),
+      detailEmpty: $id("detail-empty"),
+      detailContent: $id("detail-content"),
+      detailHeader: $id("detail-header"),
+      detailMeta: $id("detail-meta"),
+      detailTabs: $id("detail-tabs"),
+      logSection: $id("log-section"),
+      settingsModal: $id("settings-modal"),
+      settingsError: $id("settings-error"),
+      schedulerModal: $id("scheduler-modal"),
+      schedulerClose: $id("scheduler-close"),
+      schedulerStatusCard: $id("scheduler-status-card"),
+      schedulerInterval: $id("scheduler-interval"),
+      schedulerApply: $id("scheduler-apply"),
+      schedulerRefresh: $id("scheduler-refresh"),
+      schedulerToggle: $id("scheduler-toggle"),
+      schedulerRun: $id("scheduler-run"),
+      schedulerTest: $id("scheduler-test"),
+      schedulerError: $id("scheduler-error"),
+      schedulerPrefix: $id("scheduler-prefix"),
+      schedulerNodeSearch: $id("scheduler-node-search"),
+      schedulerNodeSummary: $id("scheduler-node-summary"),
+      schedulerNodeList: $id("scheduler-node-list"),
+      settingNodeSearch: $id("setting-node-search"),
+      settingNodeSummary: $id("setting-node-summary"),
+      settingNodeList: $id("setting-node-list"),
+      toast: $id("toast"),
+      detailPane: $id("detail-pane"),
+    });
+  }
+
+  function errText(error) {
+    if (typeof error === "string") return error;
+    if (error && typeof error.message === "string") return error.message;
+    try {
+      return JSON.stringify(error);
+    } catch (_) {
+      return String(error);
+    }
+  }
+
+  function make(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function baseState(value) {
+    const trimmed = String(value || "").trim().replace(/\+$/, "");
+    return (trimmed.split(/\s+/)[0] || "").toUpperCase();
+  }
+
+  function isTerminalState(value) {
+    return TERMINAL_STATES.has(baseState(value));
+  }
+
+  function stateRank(value) {
+    const base = baseState(value);
+    if (RUNNING_STATES.has(base)) return 0;
+    if (base === "PENDING") return 1;
+    if (TERMINAL_STATES.has(base)) return 3;
+    return 2;
+  }
+
+  function stateMatches(value, filter) {
+    const base = baseState(value);
+    switch (filter) {
+      case "running":
+        return stateRank(value) === 0;
+      case "pending":
+        return stateRank(value) === 1;
+      case "completed":
+        return base === "COMPLETED";
+      case "failed":
+        return TERMINAL_STATES.has(base) && base !== "COMPLETED";
+      default:
+        return true;
+    }
+  }
+
+  function stateClass(value) {
+    const base = baseState(value);
+    if (RUNNING_STATES.has(base)) return "state-running";
+    if (base === "PENDING") return "state-pending";
+    if (base === "COMPLETED") return "state-completed";
+    if (["CANCELLED", "PREEMPTED", "REVOKED"].includes(base)) return "state-cancelled";
+    if (TERMINAL_STATES.has(base)) return "state-failed";
+    return "state-neutral";
+  }
+
+  function nodeStateClass(value) {
+    const upper = String(value || "").toUpperCase();
+    if (/(DOWN|DRAIN|FAIL)/.test(upper)) return "state-error";
+    if (upper.includes("IDLE")) return "state-ok";
+    if (/(MIX|ALLOC)/.test(upper)) return "state-warn";
+    return "state-neutral";
+  }
+
+  function nodeListContains(nodeList, target) {
+    if (!nodeList) return false;
+    for (const rawPart of String(nodeList).split(",")) {
+      const token = rawPart.trim();
+      if (!token) continue;
+      const range = token.match(/^([^[]+)\[(\d+)-(\d+)\](.*)$/);
+      if (range) {
+        const first = Number(range[2]);
+        const last = Number(range[3]);
+        if (Number.isFinite(first) && Number.isFinite(last) && last - first <= 256) {
+          for (let n = first; n <= last; n += 1) {
+            if (`${range[1]}${n}${range[4]}` === target) return true;
+          }
+          continue;
+        }
+      }
+      if (token === target) return true;
+    }
+    return false;
+  }
+
+  function compactTime(value) {
+    const trimmed = String(value || "").trim();
+    if (!trimmed || ["N/A", "Unknown", "(null)", "None"].includes(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.length >= 16 && trimmed.includes("T")) {
+      return trimmed.slice(5, 16).replace("T", " ");
+    }
+    return trimmed;
+  }
+
+  function fileName(path) {
+    const text = String(path || "");
+    const index = text.lastIndexOf("/");
+    return index >= 0 ? text.slice(index + 1) : text;
+  }
+
+  function filteredJobs() {
+    const jobs = (state.snapshot && state.snapshot.jobs) || [];
+    const prefix = String((state.settings && state.settings.job_prefix) || "")
+      .trim()
+      .toLowerCase();
+    return jobs.filter((job) => {
+      if (prefix && !String(job.name || "").toLowerCase().startsWith(prefix)) {
+        return false;
+      }
+      if (
+        state.nodeFilter !== ALL_NODES &&
+        !nodeListContains(job.nodes || "", state.nodeFilter)
+      ) {
+        return false;
+      }
+      return stateMatches(job.state || "", state.stateFilter);
+    });
+  }
+
+  function renderNodeCards() {
+    clear(els.nodeCards);
+    const nodes = (state.snapshot && state.snapshot.nodes) || [];
+    if (!nodes.length) {
+      els.nodeCards.append(make("div", "node-card muted", "未获取到节点状态。"));
+      return;
+    }
+    for (const node of nodes) {
+      const card = make("div", "node-card");
+      const head = make("div", "node-head");
+      head.append(
+        make("div", "node-name", node.name || "-"),
+        make("div", `node-state ${nodeStateClass(node.state)}`, node.state || "UNKNOWN"),
+      );
+      card.append(head);
+
+      const metrics = make("div", "node-metrics");
+      const gpu = make("span");
+      gpu.append(
+        document.createTextNode("GPU "),
+        make("strong", "", `${node.gpu_alloc || 0}/${node.gpu_total || 0}`),
+      );
+      const cpu = make("span");
+      cpu.append(
+        document.createTextNode("CPU "),
+        make("strong", "", `${node.cpu_alloc || 0}/${node.cpu_total || 0}`),
+      );
+      metrics.append(gpu, cpu);
+      card.append(metrics);
+
+      const progress = make("div", "progress");
+      const bar = make("div", "progress-bar");
+      const ratio = node.gpu_total > 0 ? node.gpu_alloc / node.gpu_total : 0;
+      bar.style.width = `${Math.max(0, Math.min(100, ratio * 100))}%`;
+      progress.append(bar);
+      card.append(progress);
+
+      if (
+        node.reason &&
+        !["none", "(null)"].includes(String(node.reason).toLowerCase())
+      ) {
+        card.append(make("div", "node-reason", `原因：${node.reason}`));
+      }
+      els.nodeCards.append(card);
+    }
+  }
+
+  function renderJobsTable() {
+    const rows = filteredJobs();
+    const running = rows.filter((job) => stateRank(job.state) === 0).length;
+    const pending = rows.filter((job) => stateRank(job.state) === 1).length;
+    const ended = rows.filter((job) => isTerminalState(job.state)).length;
+    els.jobCounts.textContent = `运行 ${running} · 排队 ${pending} · 已结束 ${ended}`;
+    els.nodeHint.classList.toggle("hidden", state.nodeFilter === ALL_NODES);
+
+    clear(els.jobsBody);
+    for (const job of rows) {
+      const tr = document.createElement("tr");
+      tr.dataset.jobId = job.id;
+      if (job.id === state.selectedId) tr.classList.add("selected");
+      tr.title = `${job.name || ""}  ·  ${job.state || ""}`;
+
+      const stateCell = document.createElement("td");
+      stateCell.append(
+        make("span", `state-badge ${stateClass(job.state)}`, baseState(job.state)),
+      );
+      tr.append(stateCell);
+
+      tr.append(make("td", "mono", job.id || "-"));
+      tr.append(make("td", "job-name", job.name || "-"));
+      const nodeCell = make("td", job.nodes ? "" : "muted-cell", job.nodes || "待分配");
+      tr.append(nodeCell);
+      tr.append(make("td", "", job.gpus > 0 ? String(job.gpus) : "-"));
+      tr.append(make("td", "", job.elapsed || "-"));
+      tr.append(make("td", "", compactTime(job.start) || "-"));
+      els.jobsBody.append(tr);
+    }
+    els.emptyState.classList.toggle("hidden", rows.length > 0);
+  }
+
+  function updateTabs() {
+    document.querySelectorAll(".tab-btn").forEach((button) => {
+      button.classList.toggle("active", button.dataset.tab === state.logTab);
+    });
+  }
+
+  function renderDetailHeader(row) {
+    clear(els.detailHeader);
+    const titleRow = make("div", "detail-title-row");
+    const left = make("div");
+    left.append(
+      make("h2", "detail-name", row.name || "(未命名任务)"),
+      make("div", "detail-id", `#${row.id || "-"}`),
+    );
+    titleRow.append(left);
+    if (state.loadingDetail || state.loadingLogs || state.loadingCandidate) {
+      const loading = make("span", "detail-loading");
+      loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
+      titleRow.append(loading);
+    }
+    els.detailHeader.append(titleRow);
+
+    const stateRow = make("div", "detail-state-row");
+    stateRow.append(
+      make("span", `state-badge ${stateClass(row.state)}`, baseState(row.state)),
+      make("span", "", `${row.partition || "-"} · ${row.nodes || "待分配节点"}`),
+    );
+    if (row.gpus > 0) stateRow.append(make("span", "", `${row.gpus} GPU`));
+    els.detailHeader.append(stateRow);
+
+    if (state.detailError) {
+      const error = make("div", "detail-error");
+      error.append(make("span", "", state.detailError));
+      const retry = make("button", "btn", "重试读取");
+      retry.dataset.action = "refresh-logs";
+      error.append(retry);
+      els.detailHeader.append(error);
+    }
+  }
+
+  function renderDetailMeta(row) {
+    clear(els.detailMeta);
+    const details = state.details;
+    if (!details) {
+      if (state.loadingDetail) {
+        els.detailMeta.append(
+          make("div", "meta-label", "详情"),
+          make("div", "meta-value", "正在读取 Slurm 详情…"),
+        );
+      } else {
+        els.detailMeta.append(
+          make("div", "meta-label", "详情"),
+          make("div", "meta-value", "尚无任务详情。"),
+        );
+      }
+      return;
+    }
+
+    const fields = details.fields || {};
+    const pick = (...keys) => {
+      for (const key of keys) {
+        const value = fields[key];
+        if (value !== undefined && value !== null && String(value).trim() !== "") {
+          return String(value);
+        }
+      }
+      return "";
+    };
+    const add = (label, value, mono = false) => {
+      if (value === undefined || value === null || String(value).trim() === "") return;
+      els.detailMeta.append(make("div", "meta-label", label));
+      els.detailMeta.append(make("div", `meta-value${mono ? " mono" : ""}`, value));
+    };
+
+    add("状态", pick("JobState", "State") || row.state || "-");
+    add(
+      "节点 / 分区",
+      `${pick("NodeList") || row.nodes || "待分配"}  ·  ${pick("Partition") || row.partition || "-"}`,
+    );
+    add("CPU / GPU", `${pick("NumCPUs") || row.cpus || "-"} CPU  ·  ${row.gpus || 0} GPU`);
+    const elapsed = pick("RunTime", "Elapsed") || row.elapsed || "-";
+    const limit = pick("TimeLimit") || row.time_limit || "";
+    add("用时 / 时限", limit && limit !== "N/A" ? `${elapsed} / ${limit}` : elapsed);
+    add(
+      "开始 / 结束",
+      `${pick("StartTime") || row.start || "-"}  →  ${pick("EndTime") || row.end || "-"}`,
+    );
+    add("退出码", pick("ExitCode") || row.exit_code || "");
+    const workDir = details.work_dir || pick("WorkDir");
+    add("工作目录", workDir, true);
+    const command = details.command || pick("Command", "SubmitLine");
+    add("提交脚本 / 命令", command, true);
+  }
+
+  function renderLogSection(row) {
+    clear(els.logSection);
+    const details = state.details;
+    if (!details) {
+      const message = state.loadingDetail
+        ? "正在读取任务详情…"
+        : state.detailError
+          ? "详情读取失败，可点击上方“重试读取”。"
+          : "尚无任务详情。";
+      els.logSection.append(make("div", "log-placeholder", message));
+      return;
+    }
+
+    if (state.logTab === "raw") {
+      els.logSection.append(
+        make(
+          "div",
+          "log-note",
+          details.from_sacct
+            ? "来源：sacct（历史记录；超过 Slurm 5 分钟保留期时无法取得 StdOut/StdErr）"
+            : "来源：scontrol show job",
+        ),
+      );
+      const pre = make("pre", "log-content", details.raw || "");
+      els.logSection.append(pre);
+      pre.scrollTop = 0;
+      return;
+    }
+
+    const isError = state.logTab === "error";
+    const stdoutPath = state.resolvedStdoutPath || details.stdout_path || "";
+    const stderrPath = state.resolvedStderrPath || details.stderr_path || "";
+    const sameFile = Boolean(stderrPath && stderrPath === stdoutPath);
+    const path = isError ? stderrPath : stdoutPath;
+
+    const toolbar = make("div", "log-toolbar");
+    const pathWrap = make("div", "log-path-wrap");
+    pathWrap.append(make("span", "", "日志路径"));
+    pathWrap.append(
+      make(
+        "span",
+        "log-path",
+        path || (isError ? "未找到 StdErr 路径" : "未找到 StdOut 路径"),
+      ),
+    );
+    toolbar.append(pathWrap);
+    const refreshButton = make(
+      "button",
+      "btn",
+      state.logsLoaded ? "刷新日志" : "加载日志",
+    );
+    refreshButton.dataset.action = "refresh-logs";
+    refreshButton.disabled = state.loadingDetail || state.loadingLogs;
+    toolbar.append(refreshButton);
+    if (state.loadingDetail || state.loadingLogs || state.loadingCandidate) {
+      const loading = make("span", "detail-loading");
+      loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
+      toolbar.append(loading);
+    }
+    els.logSection.append(toolbar);
+
+    if (!state.logsLoaded) {
+      els.logSection.append(
+        make(
+          "div",
+          "log-placeholder",
+          state.loadingLogs
+            ? "正在读取日志…"
+            : "日志尚未加载，点击“加载日志”读取 StdOut / StdErr。",
+        ),
+      );
+      return;
+    }
+
+    if (!isError && state.candidates.length) {
+      const list = make("div", "candidate-list");
+      list.append(make("span", "candidate-label", "候选日志文件"));
+      state.candidates.forEach((candidate, index) => {
+        const chip = make(
+          "button",
+          `chip${candidate === state.resolvedStdoutPath ? " active" : ""}`,
+          fileName(candidate),
+        );
+        chip.dataset.candidateIndex = String(index);
+        chip.title = candidate;
+        list.append(chip);
+      });
+      els.logSection.append(list);
+    }
+    for (const warning of state.logErrors) {
+      els.logSection.append(make("div", "log-warning", warning));
+    }
+
+    const appendLog = (text) => {
+      const pre = make("pre", "log-content", String(text).trim() === "" ? "(日志为空)" : text);
+      els.logSection.append(pre);
+      requestAnimationFrame(() => {
+        pre.scrollTop = pre.scrollHeight;
+      });
+    };
+
+    if (isError && sameFile) {
+      els.logSection.append(
+        make(
+          "div",
+          "log-note",
+          "StdErr 与 StdOut 指向同一个文件，内容与“输出日志”相同。",
+        ),
+      );
+      if (state.stdoutLog !== null && state.stdoutLog !== undefined) {
+        appendLog(state.stdoutLog);
+      } else {
+        els.logSection.append(make("div", "log-placeholder", "没有读取到日志内容。"));
+      }
+      return;
+    }
+
+    const log = isError ? state.stderrLog : state.stdoutLog;
+    if (log !== null && log !== undefined) {
+      appendLog(log);
+    } else if (state.loadingLogs || state.loadingCandidate) {
+      els.logSection.append(make("div", "log-placeholder", "正在读取日志…"));
+    } else if (isError) {
+      els.logSection.append(
+        make("div", "log-placeholder", "没有单独的错误日志，或日志尚未读取。"),
+      );
+    } else if (!path) {
+      els.logSection.append(
+        make(
+          "div",
+          "log-placeholder",
+          "该任务可能已超过 Slurm 的 5 分钟详情保留期，且未在工作目录找到日志。",
+        ),
+      );
+    } else {
+      els.logSection.append(make("div", "log-placeholder", "尚未读取到日志内容。"));
+    }
+  }
+
+  function renderDetail() {
+    const row =
+      ((state.snapshot && state.snapshot.jobs) || []).find(
+        (job) => job.id === state.selectedId,
+      ) || null;
+    if (!row) {
+      els.detailContent.classList.add("hidden");
+      els.detailEmpty.classList.remove("hidden");
+      return;
+    }
+    els.detailEmpty.classList.add("hidden");
+    els.detailContent.classList.remove("hidden");
+    renderDetailHeader(row);
+    renderDetailMeta(row);
+    updateTabs();
+    renderLogSection(row);
+  }
+
+  function renderStatus() {
+    els.autoRefresh.checked = state.autoRefresh;
+    els.refreshBtn.disabled = state.loadingSnapshot;
+    els.refreshBtn.textContent = state.loadingSnapshot ? "刷新中…" : "刷新";
+    els.statusDot.className = "status-dot";
+    if (state.error) {
+      els.statusDot.classList.add("error");
+      els.statusText.textContent = "查询失败";
+    } else if (state.loadingSnapshot) {
+      els.statusDot.classList.add("busy");
+      els.statusText.textContent = "正在查询 Slurm…";
+    } else if (state.snapshot && state.snapshot.fetched_at) {
+      els.statusDot.classList.add("ok");
+      els.statusText.textContent = `最近刷新 ${state.snapshot.fetched_at} · 共 ${state.snapshot.jobs.length} 条任务记录`;
+    } else {
+      els.statusDot.classList.add("busy");
+      els.statusText.textContent = "正在连接…";
+    }
+  }
+
+  function renderError() {
+    if (state.error) {
+      els.errorBanner.textContent = `查询失败：${state.error}`;
+      els.errorBanner.classList.remove("hidden");
+    } else {
+      els.errorBanner.classList.add("hidden");
+    }
+  }
+
+  function renderAll() {
+    renderNodeCards();
+    renderJobsTable();
+    renderDetail();
+    renderStatus();
+    renderError();
+  }
+
+  function populateNodeFilter() {
+    const settings = state.settings || DEFAULT_SETTINGS;
+    const nodes = [ALL_NODES, ...(settings.nodes || [])];
+    clear(els.nodeFilter);
+    for (const node of nodes) {
+      const option = document.createElement("option");
+      option.value = node;
+      option.textContent = node;
+      els.nodeFilter.append(option);
+    }
+    if (!nodes.includes(state.nodeFilter)) state.nodeFilter = ALL_NODES;
+    els.nodeFilter.value = state.nodeFilter;
+  }
+
+  function applySettingsToControls() {
+    const settings = state.settings || DEFAULT_SETTINGS;
+    els.prefixFilter.value = settings.job_prefix || "";
+    els.autoRefresh.checked = state.autoRefresh;
+    els.stateFilter.value = state.stateFilter;
+    els.historyFilter.value = state.historyRange;
+    populateNodeFilter();
+  }
+
+  async function refreshSnapshot({ refreshDetails = false } = {}) {
+    if (!invoke || state.loadingSnapshot) return;
+    const seq = ++snapshotSeq;
+    state.loadingSnapshot = true;
+    state.error = "";
+    renderStatus();
+    renderError();
+    try {
+      const snapshot = await invoke("fetch_snapshot", { range: state.historyRange });
+      if (seq !== snapshotSeq) return;
+      state.snapshot = snapshot || { nodes: [], jobs: [], fetched_at: "" };
+      state.loadingSnapshot = false;
+      renderAll();
+      await syncSelection({ forceDetails: refreshDetails });
+    } catch (error) {
+      if (seq !== snapshotSeq) return;
+      state.error = errText(error);
+    } finally {
+      if (seq === snapshotSeq) {
+        state.loadingSnapshot = false;
+        renderStatus();
+        renderError();
+      }
+    }
+  }
+
+  async function syncSelection({ forceDetails = false } = {}) {
+    const rows = filteredJobs();
+    if (state.selectedId && rows.some((job) => job.id === state.selectedId)) {
+      if (forceDetails) {
+        await loadDetails(state.selectedId, { clear: false });
+      } else if (!state.details && !state.loadingDetail && !state.detailError) {
+        await loadDetails(state.selectedId, { clear: true });
+      }
+      return;
+    }
+    const next = rows[0] ? rows[0].id : null;
+    if (next) {
+      state.selectedId = next;
+      await loadDetails(next, { clear: true });
+    } else {
+      detailSeq += 1;
+      state.selectedId = null;
+      state.details = null;
+      state.stdoutLog = null;
+      state.stderrLog = null;
+      state.candidates = [];
+      state.logErrors = [];
+      state.resolvedStdoutPath = "";
+      state.resolvedStderrPath = "";
+      state.loadingDetail = false;
+      state.loadingLogs = false;
+      state.loadingCandidate = false;
+      state.logsLoaded = false;
+      state.detailError = "";
+      logSeq += 1;
+      renderAll();
+    }
+  }
+
+  async function loadDetails(jobId, { clear = true } = {}) {
+    if (!invoke || !jobId) return;
+    const seq = ++detailSeq;
+    logSeq += 1;
+    state.selectedId = jobId;
+    state.loadingDetail = true;
+    state.loadingLogs = false;
+    state.detailError = "";
+    if (clear) {
+      state.details = null;
+      state.stdoutLog = null;
+      state.stderrLog = null;
+      state.logErrors = [];
+      state.candidates = [];
+      state.resolvedStdoutPath = "";
+      state.resolvedStderrPath = "";
+      state.logsLoaded = false;
+      state.logTab = "output";
+    }
+    renderAll();
+    try {
+      const details = await invoke("fetch_job_details", { jobId });
+      if (seq !== detailSeq) return;
+      state.details = details || null;
+    } catch (error) {
+      if (seq !== detailSeq) return;
+      state.detailError = errText(error);
+      state.details = null;
+    } finally {
+      if (seq === detailSeq) {
+        state.loadingDetail = false;
+        renderAll();
+      }
+    }
+  }
+
+  async function loadJobLogs(jobId) {
+    if (!invoke || !jobId) return;
+    const seq = ++logSeq;
+    state.loadingLogs = true;
+    state.logErrors = [];
+    renderDetail();
+    try {
+      const bundle = await invoke("fetch_job_bundle", { jobId });
+      if (seq !== logSeq || jobId !== state.selectedId) return;
+      if (bundle.details) state.details = bundle.details;
+      state.stdoutLog = bundle.stdout_log === undefined ? null : bundle.stdout_log;
+      state.stderrLog = bundle.stderr_log === undefined ? null : bundle.stderr_log;
+      state.logErrors = Array.isArray(bundle.log_errors) ? bundle.log_errors : [];
+      state.candidates = Array.isArray(bundle.candidates) ? bundle.candidates : [];
+      state.resolvedStdoutPath = bundle.resolved_stdout_path || "";
+      state.resolvedStderrPath = bundle.resolved_stderr_path || "";
+      state.logsLoaded = true;
+    } catch (error) {
+      if (seq !== logSeq) return;
+      state.logErrors = [errText(error)];
+      state.logsLoaded = true;
+    } finally {
+      if (seq === logSeq) {
+        state.loadingLogs = false;
+        renderAll();
+      }
+    }
+  }
+
+  async function refreshLogs() {
+    if (!state.selectedId) return;
+    await loadJobLogs(state.selectedId);
+  }
+
+  async function loadCandidateLog(path) {
+    if (!invoke || !path || !state.selectedId || state.loadingCandidate) return;
+    const seq = ++candidateSeq;
+    const jobId = state.selectedId;
+    state.loadingCandidate = true;
+    renderDetail();
+    try {
+      const log = await invoke("fetch_log_tail", {
+        path,
+        lines: (state.settings && state.settings.log_lines) || 600,
+      });
+      if (seq !== candidateSeq || jobId !== state.selectedId) return;
+      state.resolvedStdoutPath = path;
+      state.stdoutLog = log;
+      state.logTab = "output";
+      state.logErrors = [];
+    } catch (error) {
+      if (seq !== candidateSeq) return;
+      state.logErrors = [`读取候选日志失败：${errText(error)}`];
+    } finally {
+      if (seq === candidateSeq) {
+        state.loadingCandidate = false;
+        renderAll();
+      }
+    }
+  }
+
+  function nodeInfoByName(name) {
+    return availableNodes.find((node) => node.name === name) || null;
+  }
+
+  function candidateNodeNames() {
+    const names = new Set(availableNodes.map((node) => node.name));
+    for (const name of settingsSelectedNodes) names.add(name);
+    for (const name of schedulerSelectedNodes) names.add(name);
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }
+
+  function renderNodePicker(listEl, summaryEl, selectedSet, query, onChanged) {
+    clear(listEl);
+    const needle = String(query || "").trim().toLowerCase();
+    const names = candidateNodeNames().filter(
+      (name) => !needle || name.toLowerCase().includes(needle),
+    );
+    if (!names.length) {
+      listEl.append(
+        make(
+          "div",
+          "node-check-empty",
+          availableNodesLoading
+            ? "正在读取集群节点…"
+            : availableNodesError
+              ? `无法读取节点列表：${availableNodesError}`
+              : "没有匹配的节点",
+        ),
+      );
+      summaryEl.textContent = `已选 ${selectedSet.size} 个`;
+      return;
+    }
+    for (const name of names) {
+      const info = nodeInfoByName(name);
+      const label = make("label", "node-check");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = selectedSet.has(name);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selectedSet.add(name);
+        else selectedSet.delete(name);
+        onChanged();
+      });
+      label.append(checkbox, make("span", "node-check-name", name));
+      if (info) {
+        label.append(
+          make("span", "node-check-meta", `${info.partition} · ${info.state}`),
+        );
+      }
+      listEl.append(label);
+    }
+    summaryEl.textContent = `已选 ${selectedSet.size} 个${availableNodesError ? " · 节点列表加载失败" : ""}`;
+    if (availableNodesError) {
+      summaryEl.title = `节点列表读取失败：${availableNodesError}`;
+    } else {
+      summaryEl.removeAttribute("title");
+    }
+  }
+
+  function renderSettingsNodePicker() {
+    renderNodePicker(
+      els.settingNodeList,
+      els.settingNodeSummary,
+      settingsSelectedNodes,
+      settingsNodeQuery,
+      () => renderSettingsNodePicker(),
+    );
+  }
+
+  function renderSchedulerNodePicker() {
+    renderNodePicker(
+      els.schedulerNodeList,
+      els.schedulerNodeSummary,
+      schedulerSelectedNodes,
+      schedulerNodeQuery,
+      () => {
+        schedulerDraftDirty = true;
+        renderSchedulerNodePicker();
+      },
+    );
+  }
+
+  async function loadAvailableNodes(force = false) {
+    if (!invoke || availableNodesLoading) return;
+    if (!force && availableNodes.length) return;
+    availableNodesLoading = true;
+    try {
+      const nodes = await invoke("fetch_available_nodes");
+      if (Array.isArray(nodes)) availableNodes = nodes;
+      availableNodesError = "";
+    } catch (error) {
+      availableNodesError = errText(error);
+    } finally {
+      availableNodesLoading = false;
+      renderSettingsNodePicker();
+      renderSchedulerNodePicker();
+    }
+  }
+
+  function fillSettingsForm(settings) {
+    $id("setting-host").value = settings.host || "";
+    $id("setting-user").value = settings.user || "";
+    $id("setting-port").value = settings.port || 10022;
+    $id("setting-identity").value = settings.identity || "";
+    $id("setting-prefix").value = settings.job_prefix || "";
+    $id("setting-log-lines").value = settings.log_lines || 600;
+    settingsSelectedNodes = new Set(settings.nodes || []);
+    settingsNodeQuery = "";
+    if (els.settingNodeSearch) els.settingNodeSearch.value = "";
+    renderSettingsNodePicker();
+  }
+
+  function showSettingsError(message) {
+    els.settingsError.textContent = message;
+    els.settingsError.classList.remove("hidden");
+  }
+
+  function openSettings() {
+    fillSettingsForm(state.settings || DEFAULT_SETTINGS);
+    els.settingsError.classList.add("hidden");
+    els.settingsModal.classList.remove("hidden");
+    loadAvailableNodes();
+  }
+
+  function closeSettings() {
+    els.settingsModal.classList.add("hidden");
+  }
+
+  async function saveSettingsFromForm() {
+    if (!invoke) return;
+    const host = $id("setting-host").value.trim();
+    const user = $id("setting-user").value.trim();
+    const port = Number($id("setting-port").value);
+    const identity = $id("setting-identity").value.trim();
+    const nodes = Array.from(settingsSelectedNodes);
+    const jobPrefix = $id("setting-prefix").value.trim();
+    const logLines = Math.max(50, Math.min(5000, Number($id("setting-log-lines").value) || 600));
+
+    if (!host || !user) {
+      showSettingsError("SSH 主机和用户名不能为空。");
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      showSettingsError("SSH 端口必须在 1 到 65535 之间。");
+      return;
+    }
+    if (!identity) {
+      showSettingsError("私钥路径不能为空。");
+      return;
+    }
+    if (!nodes.length) {
+      showSettingsError("至少填写一个目标节点。");
+      return;
+    }
+    if (nodes.some((node) => !/^[A-Za-z0-9._-]+$/.test(node))) {
+      showSettingsError("节点名只能包含字母、数字、点、下划线和短横线。");
+      return;
+    }
+
+    const settings = {
+      host,
+      user,
+      port,
+      identity,
+      nodes,
+      job_prefix: jobPrefix,
+      log_lines: logLines,
+      monitor: state.settings.monitor || DEFAULT_SETTINGS.monitor,
+    };
+    try {
+      const saved = await invoke("save_settings", { settings });
+      state.settings = saved;
+      state.nodeFilter = ALL_NODES;
+      closeSettings();
+      applySettingsToControls();
+      renderAll();
+      showToast("连接设置已保存");
+      await refreshSnapshot({ refreshDetails: true });
+    } catch (error) {
+      showSettingsError(errText(error));
+    }
+  }
+
+  function showToast(message) {
+    els.toast.textContent = message;
+    els.toast.classList.remove("hidden");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      els.toast.classList.add("hidden");
+    }, 2600);
+  }
+
+  function formatMonitorTime(value) {
+    if (!value) return "—";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  }
+
+  function monitorResultLabel(status) {
+    if (!status) return "读取中";
+    switch (status.last_result) {
+      case "idle":
+        return "尚未检查";
+      case "baseline":
+        return "已建立基线（不补发历史通知）";
+      case "success":
+        return "检查成功";
+      case "error":
+        return "查询失败";
+      case "notify_error":
+        return "通知发送失败";
+      default:
+        return status.last_result || "未知";
+    }
+  }
+
+  function monitorDisplay(status) {
+    if (!status) return { label: "读取中", className: "unknown" };
+    if (!status.enabled) return { label: "已暂停", className: "paused" };
+    if (status.checking) return { label: "正在检查", className: "enabled" };
+    if (status.last_result === "error") {
+      return { label: "已启用 · 上次失败", className: "paused" };
+    }
+    return { label: "已启用", className: "enabled" };
+  }
+
+  function populateSchedulerForm(status) {
+    if (!status) return;
+    if (document.activeElement !== els.schedulerInterval) {
+      els.schedulerInterval.value = status.interval_minutes;
+    }
+    if (document.activeElement !== els.schedulerPrefix) {
+      els.schedulerPrefix.value = status.job_prefix || "";
+    }
+    schedulerSelectedNodes = new Set(status.nodes || []);
+    schedulerDraftDirty = false;
+    renderSchedulerNodePicker();
+  }
+
+  function renderScheduler() {
+    const display = monitorDisplay(schedulerStatus);
+    let dotClass = "neutral";
+    if (display.className === "enabled") {
+      dotClass = schedulerStatus && schedulerStatus.checking ? "busy" : "ok";
+    }
+    if (
+      schedulerStatus &&
+      schedulerStatus.enabled &&
+      (schedulerStatus.last_result === "error" || schedulerStatus.last_result === "notify_error")
+    ) {
+      dotClass = "error";
+    }
+    els.schedulerDot.className = `status-dot ${dotClass}`;
+    els.schedulerBtn.title = `应用内定时提醒：${display.label}`;
+
+    clear(els.schedulerStatusCard);
+    if (!schedulerStatus) {
+      els.schedulerStatusCard.append(
+        make(
+          "div",
+          "scheduler-empty",
+          schedulerLoading ? "正在读取内置定时监控状态…" : "暂无定时监控状态。",
+        ),
+      );
+    } else {
+      const head = make("div", "scheduler-status-head");
+      head.append(
+        make("span", "scheduler-task-name", "应用内定时提醒"),
+        make("span", `scheduler-state-badge ${display.className}`, display.label),
+      );
+      els.schedulerStatusCard.append(head);
+
+      const grid = make("div", "scheduler-status-grid");
+      const add = (label, value) => {
+        grid.append(
+          make("div", "scheduler-status-label", label),
+          make("div", "scheduler-status-value", value),
+        );
+      };
+      add(
+        "下次检查",
+        !schedulerStatus.enabled
+          ? "已暂停"
+          : schedulerStatus.checking
+            ? "正在检查…"
+            : formatMonitorTime(schedulerStatus.next_check_at),
+      );
+      add("上次检查", formatMonitorTime(schedulerStatus.last_check_at));
+      add("上次结果", monitorResultLabel(schedulerStatus));
+      if (schedulerStatus.last_error) {
+        add("错误信息", schedulerStatus.last_error);
+      }
+      add("当前活动", `${schedulerStatus.active_count || 0} 个运行中任务`);
+      add(
+        "上次通知",
+        schedulerStatus.last_notified_at
+          ? formatMonitorTime(schedulerStatus.last_notified_at)
+          : "尚未通知",
+      );
+      add("检查间隔", `每 ${schedulerStatus.interval_minutes} 分钟`);
+      add(
+        "监控节点",
+        (schedulerStatus.nodes || []).join(", ") || "—",
+      );
+      add("任务名前缀", schedulerStatus.job_prefix || "全部任务");
+      els.schedulerStatusCard.append(grid);
+
+      const finished = schedulerStatus.last_finished || [];
+      if (finished.length) {
+        const box = make("div", "scheduler-finished");
+        box.append(make("div", "scheduler-finished-title", `上次通知任务（${finished.length} 个）`));
+        for (const job of finished.slice(0, 4)) {
+          box.append(
+            make(
+              "div",
+              "scheduler-finished-item",
+              `${job.job_id} · ${job.job_name} · ${job.state} · ${job.nodes} · exit ${job.exit_code}`,
+            ),
+          );
+        }
+        if (finished.length > 4) {
+          box.append(make("div", "scheduler-finished-more", `另有 ${finished.length - 4} 个任务`));
+        }
+        els.schedulerStatusCard.append(box);
+      }
+    }
+
+    if (
+      schedulerStatus &&
+      !schedulerDraftDirty &&
+      !els.schedulerModal.classList.contains("hidden")
+    ) {
+      populateSchedulerForm(schedulerStatus);
+    }
+    els.schedulerApply.disabled = schedulerActionPending;
+    els.schedulerToggle.disabled = schedulerActionPending;
+    els.schedulerRun.disabled = schedulerActionPending;
+    els.schedulerTest.disabled = schedulerActionPending;
+    els.schedulerRefresh.disabled = schedulerLoading || schedulerActionPending;
+    els.schedulerToggle.textContent =
+      schedulerStatus && schedulerStatus.enabled ? "暂停提醒" : "启用提醒";
+    if (schedulerError) {
+      els.schedulerError.textContent = schedulerError;
+      els.schedulerError.classList.remove("hidden");
+    } else {
+      els.schedulerError.classList.add("hidden");
+    }
+  }
+
+  async function refreshSchedulerStatus() {
+    if (!invoke || schedulerLoading) return;
+    schedulerLoading = true;
+    try {
+      schedulerStatus = await invoke("get_monitor_status");
+      schedulerError = "";
+    } catch (error) {
+      schedulerError = errText(error);
+    } finally {
+      schedulerLoading = false;
+      renderScheduler();
+    }
+  }
+
+  function openScheduler() {
+    schedulerError = "";
+    schedulerDraftDirty = false;
+    els.schedulerModal.classList.remove("hidden");
+    if (schedulerStatus) {
+      populateSchedulerForm(schedulerStatus);
+    } else {
+      const monitor = (state.settings && state.settings.monitor) || DEFAULT_SETTINGS.monitor;
+      schedulerSelectedNodes = new Set(monitor.nodes || []);
+      schedulerNodeQuery = "";
+      els.schedulerNodeSearch.value = "";
+      els.schedulerInterval.value = monitor.interval_minutes || 20;
+      els.schedulerPrefix.value = monitor.job_prefix || "";
+      renderSchedulerNodePicker();
+    }
+    renderScheduler();
+    refreshSchedulerStatus();
+    loadAvailableNodes();
+  }
+
+  function closeScheduler() {
+    els.schedulerModal.classList.add("hidden");
+  }
+
+  async function applySchedulerConfig() {
+    if (!invoke || schedulerActionPending) return;
+    const minutes = Number(els.schedulerInterval.value);
+    const prefix = els.schedulerPrefix.value.trim();
+    const nodes = Array.from(schedulerSelectedNodes);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      schedulerError = "检查间隔必须是 1 到 1440 之间的整数分钟。";
+      renderScheduler();
+      return;
+    }
+    if (!nodes.length) {
+      schedulerError = "至少选择一个监控节点。";
+      renderScheduler();
+      return;
+    }
+    if (nodes.some((node) => !/^[A-Za-z0-9._-]+$/.test(node))) {
+      schedulerError = "节点名只能包含字母、数字、点、下划线和短横线。";
+      renderScheduler();
+      return;
+    }
+    schedulerActionPending = true;
+    schedulerError = "";
+    renderScheduler();
+    try {
+      const status = await invoke("save_monitor_config", { minutes, nodes, prefix });
+      schedulerStatus = status;
+      schedulerDraftDirty = false;
+      populateSchedulerForm(status);
+      showToast(`定时提醒已更新：每 ${minutes} 分钟，监控 ${nodes.length} 个节点`);
+    } catch (error) {
+      schedulerError = errText(error);
+    } finally {
+      schedulerActionPending = false;
+      renderScheduler();
+    }
+  }
+
+  async function toggleScheduler() {
+    if (!invoke || schedulerActionPending) return;
+    const enabled = !(schedulerStatus && schedulerStatus.enabled);
+    schedulerActionPending = true;
+    schedulerError = "";
+    renderScheduler();
+    try {
+      schedulerStatus = await invoke("set_monitor_enabled", { enabled });
+      showToast(enabled ? "定时提醒已启用" : "定时提醒已暂停");
+    } catch (error) {
+      schedulerError = errText(error);
+    } finally {
+      schedulerActionPending = false;
+      renderScheduler();
+    }
+  }
+
+  async function runSchedulerNow() {
+    if (!invoke || schedulerActionPending) return;
+    schedulerActionPending = true;
+    schedulerError = "";
+    renderScheduler();
+    try {
+      schedulerStatus = await invoke("run_monitor_now");
+      showToast("已触发后台检查");
+    } catch (error) {
+      schedulerError = errText(error);
+    } finally {
+      schedulerActionPending = false;
+      renderScheduler();
+      setTimeout(refreshSchedulerStatus, 800);
+      setTimeout(refreshSchedulerStatus, 2500);
+      setTimeout(refreshSchedulerStatus, 8000);
+    }
+  }
+
+  async function sendSchedulerTest() {
+    if (!invoke || schedulerActionPending) return;
+    schedulerActionPending = true;
+    schedulerError = "";
+    renderScheduler();
+    try {
+      await invoke("send_test_notification");
+      showToast("测试通知已发送");
+    } catch (error) {
+      schedulerError = errText(error);
+    } finally {
+      schedulerActionPending = false;
+      renderScheduler();
+    }
+  }
+  function bindEvents() {
+    els.refreshBtn.addEventListener("click", () => {
+      refreshSnapshot({ refreshDetails: false });
+    });
+    els.autoRefresh.addEventListener("change", (event) => {
+      state.autoRefresh = Boolean(event.target.checked);
+      renderStatus();
+    });
+    els.settingsBtn.addEventListener("click", openSettings);
+    $id("settings-close").addEventListener("click", closeSettings);
+    $id("settings-cancel").addEventListener("click", closeSettings);
+    $id("settings-save").addEventListener("click", saveSettingsFromForm);
+    $id("settings-reset").addEventListener("click", () => {
+      fillSettingsForm(DEFAULT_SETTINGS);
+      els.settingsError.classList.add("hidden");
+    });
+    els.settingsModal
+      .querySelector("[data-close-modal]")
+      .addEventListener("click", closeSettings);
+
+    els.schedulerBtn.addEventListener("click", openScheduler);
+    els.schedulerClose.addEventListener("click", closeScheduler);
+    els.schedulerModal
+      .querySelector("[data-close-scheduler]")
+      .addEventListener("click", closeScheduler);
+    els.schedulerApply.addEventListener("click", applySchedulerConfig);
+    els.schedulerRefresh.addEventListener("click", refreshSchedulerStatus);
+    els.schedulerToggle.addEventListener("click", toggleScheduler);
+    els.schedulerRun.addEventListener("click", runSchedulerNow);
+    els.schedulerTest.addEventListener("click", sendSchedulerTest);
+    els.schedulerInterval.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") applySchedulerConfig();
+    });
+    els.schedulerInterval.addEventListener("input", () => {
+      schedulerDraftDirty = true;
+    });
+    els.schedulerPrefix.addEventListener("input", () => {
+      schedulerDraftDirty = true;
+    });
+    els.schedulerNodeSearch.addEventListener("input", (event) => {
+      schedulerNodeQuery = event.target.value;
+      renderSchedulerNodePicker();
+    });
+    els.settingNodeSearch.addEventListener("input", (event) => {
+      settingsNodeQuery = event.target.value;
+      renderSettingsNodePicker();
+    });
+    document.querySelectorAll(".preset-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        els.schedulerInterval.value = button.dataset.minutes || "20";
+        schedulerDraftDirty = true;
+        els.schedulerInterval.focus();
+      });
+    });
+
+    els.nodeFilter.addEventListener("change", async (event) => {
+      state.nodeFilter = event.target.value;
+      renderAll();
+      await syncSelection();
+    });
+    els.prefixFilter.addEventListener("input", async (event) => {
+      if (state.settings) state.settings.job_prefix = event.target.value;
+      renderAll();
+      await syncSelection();
+    });
+    els.stateFilter.addEventListener("change", async (event) => {
+      state.stateFilter = event.target.value;
+      renderAll();
+      await syncSelection();
+    });
+    els.historyFilter.addEventListener("change", async (event) => {
+      state.historyRange = event.target.value;
+      await refreshSnapshot({ refreshDetails: false });
+    });
+
+    els.detailTabs.addEventListener("click", (event) => {
+      const button = event.target.closest(".tab-btn");
+      if (!button) return;
+      state.logTab = button.dataset.tab || "output";
+      renderDetail();
+    });
+    els.detailPane.addEventListener("click", async (event) => {
+      const actionButton = event.target.closest("[data-action='refresh-logs']");
+      if (actionButton) {
+        await refreshLogs();
+        return;
+      }
+      const chip = event.target.closest("[data-candidate-index]");
+      if (chip) {
+        const index = Number(chip.dataset.candidateIndex);
+        const path = state.candidates[index];
+        if (path) await loadCandidateLog(path);
+      }
+    });
+    els.jobsBody.addEventListener("click", async (event) => {
+      const tr = event.target.closest("tr[data-job-id]");
+      if (!tr) return;
+      const jobId = tr.dataset.jobId;
+      if (!jobId) return;
+      await loadDetails(jobId, { clear: true });
+    });
+
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        closeSettings();
+        closeScheduler();
+      } else if (event.key === "F5") {
+        event.preventDefault();
+        refreshSnapshot({ refreshDetails: false });
+      }
+    });
+  }
+
+  async function init() {
+    cacheElements();
+    bindEvents();
+    if (!window.__TAURI__ || !window.__TAURI__.core) {
+      state.error = "未检测到 Tauri 运行时，请通过 TysonSlurmViewer.exe 启动。";
+      renderStatus();
+      renderError();
+      return;
+    }
+    invoke = window.__TAURI__.core.invoke;
+    try {
+      state.settings = await invoke("get_settings");
+    } catch (error) {
+      state.settings = { ...DEFAULT_SETTINGS };
+      state.error = `读取配置失败：${errText(error)}`;
+    }
+    if (!state.settings || !Array.isArray(state.settings.nodes)) {
+      state.settings = { ...DEFAULT_SETTINGS };
+    }
+    applySettingsToControls();
+    renderAll();
+    refreshSchedulerStatus();
+    setInterval(refreshSchedulerStatus, 5000);
+    await refreshSnapshot({ refreshDetails: false });
+    setInterval(() => {
+      if (state.autoRefresh) refreshSnapshot({ refreshDetails: false });
+    }, 30000);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
