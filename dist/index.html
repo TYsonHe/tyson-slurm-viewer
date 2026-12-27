@@ -253,7 +253,7 @@
           <button class="icon-btn" id="usage-close" aria-label="关闭">×</button>
         </div>
         <p class="panel-desc">
-          按工作目录统计任务 GPU 分配数量和卡时，并按任务名前缀分组。数据来自 Slurm 会计记录。
+          按工作目录和时间范围统计任务 GPU 分配数量和卡时，并按工作目录或任务名前缀分组。数据来自 Slurm 会计记录。
         </p>
         <div class="usage-query-grid">
           <label for="usage-workdir">工作目录</label>
@@ -266,6 +266,20 @@
             <option value="1">近 24 小时</option>
             <option value="7">近 7 天</option>
             <option value="30">近 30 天</option>
+            <option value="custom">自定义时间</option>
+          </select>
+          <div id="usage-custom-range" class="usage-custom-range hidden">
+            <label for="usage-start">开始时间</label>
+            <input id="usage-start" type="datetime-local" step="1" />
+            <label for="usage-end">结束时间</label>
+            <input id="usage-end" type="datetime-local" step="1" />
+            <div class="usage-custom-hint">按本地时间选择，精确到时分秒；最长 90 天。</div>
+          </div>
+          <label for="usage-group-by">划分方式</label>
+          <select id="usage-group-by">
+            <option value="both">工作目录 + 任务名前缀</option>
+            <option value="work_dir">按工作目录</option>
+            <option value="name">按任务名前缀</option>
           </select>
           <label for="usage-prefix">任务名前缀筛选</label>
           <input id="usage-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />

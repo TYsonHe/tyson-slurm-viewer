@@ -96,9 +96,13 @@
   const usageQuery = {
     work_dir: "",
     days: 7,
+    time_mode: "quick",
+    start: "",
+    end: "",
     name_prefix: "",
     group_prefix_segments: 3,
     include_subdirs: true,
+    group_by: "both",
   };
 
   const $id = (id) => document.getElementById(id);
@@ -153,6 +157,10 @@
       usageClose: $id("usage-close"),
       usageWorkdir: $id("usage-workdir"),
       usageDays: $id("usage-days"),
+      usageCustomRange: $id("usage-custom-range"),
+      usageStart: $id("usage-start"),
+      usageEnd: $id("usage-end"),
+      usageGroupBy: $id("usage-group-by"),
       usagePrefix: $id("usage-prefix"),
       usageSegments: $id("usage-segments"),
       usageSubdirs: $id("usage-subdirs"),
@@ -1143,6 +1151,34 @@
     return (state.details && state.details.work_dir) || (row && row.work_dir) || "";
   }
 
+  function pad2(value) {
+    return String(value).padStart(2, "0");
+  }
+
+  function toLocalInputValue(date) {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+
+  function normalizeDateTimeLocal(value) {
+    const text = String(value || "").trim();
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text) ? `${text}:00` : text;
+  }
+
+  function parseDateTimeLocal(value) {
+    const text = normalizeDateTimeLocal(value);
+    const match = text.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/);
+    if (!match) return null;
+    const date = new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      Number(match[6]),
+    );
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+
   function fillUsageForm() {
     if (!els.usageWorkdir.value.trim() && usageQuery.work_dir) {
       els.usageWorkdir.value = usageQuery.work_dir;
@@ -1154,10 +1190,38 @@
         usageQuery.work_dir = current;
       }
     }
-    els.usageDays.value = String(usageQuery.days || 7);
+    els.usageDays.value =
+      usageQuery.time_mode === "custom" ? "custom" : String(usageQuery.days || 7);
+    if (usageQuery.start) els.usageStart.value = usageQuery.start;
+    if (usageQuery.end) els.usageEnd.value = usageQuery.end;
+    els.usageGroupBy.value = usageQuery.group_by || "both";
     els.usagePrefix.value = usageQuery.name_prefix || "";
     els.usageSegments.value = String(usageQuery.group_prefix_segments || 3);
     els.usageSubdirs.checked = usageQuery.include_subdirs !== false;
+    syncUsageTimeControls();
+    syncUsageGroupControls();
+  }
+
+  function syncUsageTimeControls() {
+    const custom = els.usageDays.value === "custom";
+    els.usageCustomRange.classList.toggle("hidden", !custom);
+    if (!custom) return;
+    if (!els.usageStart.value) {
+      const days = usageQuery.days || 7;
+      els.usageStart.value = toLocalInputValue(new Date(Date.now() - days * 86400000));
+    }
+    if (!els.usageEnd.value) {
+      els.usageEnd.value = toLocalInputValue(new Date());
+    }
+  }
+
+  function syncUsageGroupControls() {
+    const mode = els.usageGroupBy.value || "both";
+    const nameGrouping = mode !== "work_dir";
+    els.usageSegments.disabled = !nameGrouping;
+    els.usageSegments.title = nameGrouping
+      ? ""
+      : "仅按任务名前缀分组时生效";
   }
 
   function renderUsage() {
@@ -1195,14 +1259,30 @@
     addStat("GPU 卡时", Number(stats.gpu_hours || 0).toFixed(2));
     addStat("峰值 GPU", String(stats.peak_gpu || 0));
     els.usageResult.append(summary);
+    const mode = stats.group_by || usageQuery.group_by || "both";
+    const modeLabel =
+      mode === "work_dir"
+        ? "按工作目录"
+        : mode === "name"
+          ? `按任务名前 ${usageQuery.group_prefix_segments} 段`
+          : `工作目录 + 任务名前 ${usageQuery.group_prefix_segments} 段`;
+    const rangeMode = stats.range_mode || usageQuery.time_mode || "quick";
+    const timeLabel =
+      stats.range_start && stats.range_end
+        ? rangeMode === "custom"
+          ? `${stats.range_start} 至 ${stats.range_end}`
+          : `近 ${stats.days} 天（${stats.range_start} 至 ${stats.range_end}）`
+        : `近 ${stats.days} 天`;
     els.usageResult.append(
       make(
         "div",
         "usage-result-meta",
-        `工作目录：${stats.work_dir} · 近 ${stats.days} 天 · 按任务名前 ${usageQuery.group_prefix_segments} 段分组`,
+        `工作目录：${stats.work_dir} · 时间范围：${timeLabel} · 划分方式：${modeLabel}`,
       ),
     );
 
+    const showDir = mode === "work_dir" || mode === "both";
+    const showName = mode === "name" || mode === "both";
     const wrap = make("div", "usage-table-wrap");
     if (!Array.isArray(stats.groups) || !stats.groups.length) {
       wrap.append(
@@ -1216,7 +1296,11 @@
       const table = make("table", "usage-table");
       const thead = document.createElement("thead");
       const headRow = document.createElement("tr");
-      for (const label of ["任务名前缀", "任务数", "GPU 数量", "GPU 卡时", "峰值 GPU"]) {
+      const headers = [];
+      if (showDir) headers.push("工作目录");
+      if (showName) headers.push("任务名前缀");
+      headers.push("任务数", "GPU 数量", "GPU 卡时", "峰值 GPU");
+      for (const label of headers) {
         headRow.append(make("th", "", label));
       }
       thead.append(headRow);
@@ -1224,8 +1308,9 @@
       const tbody = document.createElement("tbody");
       for (const group of stats.groups) {
         const tr = document.createElement("tr");
+        if (showDir) tr.append(make("td", "", group.work_dir || ""));
+        if (showName) tr.append(make("td", "", group.prefix || ""));
         tr.append(
-          make("td", "", group.prefix),
           make("td", "", String(group.job_count)),
           make("td", "", String(group.gpu_alloc_total)),
           make("td", "", Number(group.gpu_hours || 0).toFixed(2)),
@@ -1241,7 +1326,7 @@
       make(
         "div",
         "usage-note",
-        "GPU 数量为各任务分配 GPU 数之和；GPU 卡时 = GPU 数 × 运行小时；运行中任务按当前已用时间统计；峰值 GPU 按任务起止时间计算。",
+        "统计所选时间范围内与任务起止时间重叠的部分；GPU 数量为各任务分配 GPU 数之和；GPU 卡时 = GPU 数 × 区间内运行小时；运行中任务统计至当前时间；峰值 GPU 按所选区间内的并发 GPU 计算。",
       ),
     );
   }
@@ -1277,30 +1362,66 @@
   async function runUsageStats() {
     if (!invoke || usageLoading) return;
     const workDir = els.usageWorkdir.value.trim();
-    const days = Number(els.usageDays.value);
+    const timeMode = els.usageDays.value === "custom" ? "custom" : "quick";
+    let days = timeMode === "quick" ? Number(els.usageDays.value) : (usageQuery.days || 7);
+    let startValue = "";
+    let endValue = "";
     const prefix = els.usagePrefix.value.trim();
     const segments = Number(els.usageSegments.value);
     const includeSubdirs = Boolean(els.usageSubdirs.checked);
+    const groupBy = els.usageGroupBy.value || "both";
     if (!workDir || !workDir.startsWith("/")) {
       usageError = "请填写以 / 开头的绝对工作目录，例如 /share/home/tjfbb/...";
       renderUsage();
       return;
     }
-    if (!Number.isInteger(days) || days < 1 || days > 90) {
-      usageError = "时间范围无效。";
+    if (timeMode === "quick") {
+      if (!Number.isInteger(days) || days < 1 || days > 90) {
+        usageError = "时间范围无效。";
+        renderUsage();
+        return;
+      }
+    } else {
+      startValue = normalizeDateTimeLocal(els.usageStart.value);
+      endValue = normalizeDateTimeLocal(els.usageEnd.value);
+      const startDate = parseDateTimeLocal(startValue);
+      const endDate = parseDateTimeLocal(endValue);
+      if (!startDate || !endDate) {
+        usageError = "请填写完整的开始时间和结束时间（精确到时分秒）。";
+        renderUsage();
+        return;
+      }
+      if (endDate.getTime() <= startDate.getTime()) {
+        usageError = "结束时间必须晚于开始时间。";
+        renderUsage();
+        return;
+      }
+      if (endDate.getTime() - startDate.getTime() > 90 * 86400000) {
+        usageError = "统计时间范围不能超过 90 天。";
+        renderUsage();
+        return;
+      }
+      if (!Number.isInteger(days) || days < 1 || days > 90) days = 7;
+    }
+    if (groupBy !== "work_dir" && (!Number.isInteger(segments) || segments < 1 || segments > 8)) {
+      usageError = "前缀分组段数必须是 1 到 8 之间的整数。";
       renderUsage();
       return;
     }
-    if (!Number.isInteger(segments) || segments < 1 || segments > 8) {
-      usageError = "前缀分组段数必须是 1 到 8 之间的整数。";
+    if (!["work_dir", "name", "both"].includes(groupBy)) {
+      usageError = "划分方式无效。";
       renderUsage();
       return;
     }
     usageQuery.work_dir = workDir;
     usageQuery.days = days;
+    usageQuery.time_mode = timeMode;
+    usageQuery.start = startValue;
+    usageQuery.end = endValue;
     usageQuery.name_prefix = prefix;
     usageQuery.group_prefix_segments = segments;
     usageQuery.include_subdirs = includeSubdirs;
+    usageQuery.group_by = groupBy;
     usageLoading = true;
     usageError = "";
     renderUsage();
@@ -1309,9 +1430,12 @@
         query: {
           work_dir: workDir,
           days,
+          start: timeMode === "custom" ? startValue : null,
+          end: timeMode === "custom" ? endValue : null,
           name_prefix: prefix,
           group_prefix_segments: segments,
           include_subdirs: includeSubdirs,
+          group_by: groupBy,
         },
       });
     } catch (error) {
@@ -1568,12 +1692,25 @@
       .addEventListener("click", closeUsage);
     els.usageRun.addEventListener("click", runUsageStats);
     els.usageUseCurrent.addEventListener("click", useCurrentWorkdir);
+    els.usageDays.addEventListener("change", () => {
+      usageQuery.time_mode = els.usageDays.value === "custom" ? "custom" : "quick";
+      if (usageQuery.time_mode === "quick") {
+        usageQuery.days = Number(els.usageDays.value) || 7;
+      }
+      syncUsageTimeControls();
+    });
+    els.usageGroupBy.addEventListener("change", syncUsageGroupControls);
     els.usageWorkdir.addEventListener("keydown", (event) => {
       if (event.key === "Enter") runUsageStats();
     });
     els.usagePrefix.addEventListener("keydown", (event) => {
       if (event.key === "Enter") runUsageStats();
     });
+    for (const input of [els.usageStart, els.usageEnd]) {
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") runUsageStats();
+      });
+    }
     els.settingsBtn.addEventListener("click", () => openSettings("connection"));
     $id("settings-close").addEventListener("click", closeSettings);
     $id("settings-cancel").addEventListener("click", closeSettings);
