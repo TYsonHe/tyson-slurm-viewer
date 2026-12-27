@@ -30,6 +30,26 @@ Start-Process .\TysonSlurmViewer.exe
 
 点击页面底部 **“保存并应用”** 后，连接、自动刷新、节点展示和定时提醒设置统一保存。
 
+## GPU 使用统计
+
+点击顶部 **“使用统计”** 打开统计页面：
+
+- 输入某个 Slurm 工作目录（支持“使用当前任务目录”快捷填充）
+- 选择时间范围：近 24 小时 / 近 7 天 / 近 30 天
+- 可选任务名前缀筛选，例如 `tyson`
+- 设置前缀分组段数：按任务名中的 `-` 分段，默认前 3 段，例如 `tyson-rd-q1utility-online` 归为 `tyson-rd-q1utility`
+- 可选择是否包含子目录
+
+统计结果包含：
+
+- **任务数**
+- **GPU 数量（卡次）**：各任务分配 GPU 数之和
+- **GPU 卡时**：`GPU 数 × 运行小时` 的总和
+- **峰值 GPU**：按任务起止时间计算的最高并发 GPU 数
+- **按任务名前缀分组表**：每个前缀的任务数、GPU 数量、GPU 卡时、峰值 GPU
+
+数据来自 Slurm `sacct` 会计记录；运行中任务按当前已用时间统计，统计包含所有已分配 GPU 的任务状态。
+
 ## 应用内定时提醒
 
 点击顶部 **“设置”**，在统一设置页面左侧选择 **“定时提醒”**：
@@ -134,7 +154,7 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 
 本仓库提交完整源码、构建脚本和文档，编译产物不纳入 Git：
 
-- GitHub Releases 提供 `TysonSlurmViewer-v0.2.1-win10-win11.zip`，内含 exe 和本说明
+- GitHub Releases 提供 `TysonSlurmViewer-v0.3.0-win10-win11.zip`，内含 exe 和本说明
 - 本地运行 `build.ps1` 会在项目根目录生成 `TysonSlurmViewer.exe`
 - `dist/`、`src-tauri/`、`build.ps1`、`Cargo.lock` 构成完整可重建源码
 - 构建中间目录 `src-tauri/target` 不纳入 Git，重新编译时会自动生成

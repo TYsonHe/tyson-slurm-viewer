@@ -22,6 +22,7 @@
             <span id="auto-refresh-label">自动刷新 30s</span>
           </label>
           <button id="refresh-btn" class="btn btn-primary">刷新</button>
+          <button id="usage-btn" class="btn">使用统计</button>
           <button id="settings-btn" class="btn btn-scheduler">
             <span id="scheduler-dot" class="status-dot neutral"></span>
             设置
@@ -243,6 +244,53 @@
         </div>
       </div>
     </div>
+
+    <div id="usage-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" data-close-usage></div>
+      <div class="modal-card usage-card">
+        <div class="modal-head">
+          <h2>GPU 使用统计</h2>
+          <button class="icon-btn" id="usage-close" aria-label="关闭">×</button>
+        </div>
+        <p class="panel-desc">
+          按工作目录统计任务 GPU 分配数量和卡时，并按任务名前缀分组。数据来自 Slurm 会计记录。
+        </p>
+        <div class="usage-query-grid">
+          <label for="usage-workdir">工作目录</label>
+          <div class="usage-workdir-row">
+            <input id="usage-workdir" type="text" placeholder="/share/home/tjfbb/..." autocomplete="off" />
+            <button id="usage-use-current" class="btn">使用当前任务目录</button>
+          </div>
+          <label for="usage-days">时间范围</label>
+          <select id="usage-days">
+            <option value="1">近 24 小时</option>
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+          </select>
+          <label for="usage-prefix">任务名前缀筛选</label>
+          <input id="usage-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />
+          <label for="usage-segments">前缀分组段数</label>
+          <div class="interval-row">
+            <input id="usage-segments" type="number" min="1" max="8" step="1" value="3" />
+            <span>段（按 - 分隔，例如 tyson-rd-q1utility）</span>
+          </div>
+          <label>目录匹配</label>
+          <label class="settings-check usage-subdirs-check">
+            <input type="checkbox" id="usage-subdirs" checked />
+            <span>包含子目录</span>
+          </label>
+        </div>
+        <div class="usage-actions">
+          <button id="usage-run" class="btn btn-primary">开始统计</button>
+          <span id="usage-loading" class="detail-loading hidden">
+            <span class="spinner"></span>正在统计…
+          </span>
+        </div>
+        <div id="usage-error" class="form-error hidden"></div>
+        <div id="usage-result" class="usage-result"></div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
     <script src="app.js"></script>
   </body>

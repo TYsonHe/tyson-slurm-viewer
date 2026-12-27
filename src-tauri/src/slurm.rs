@@ -263,6 +263,10 @@ fn gpu_count_from_tres_map(map: &BTreeMap<String, String>) -> u32 {
     0
 }
 
+pub fn gpu_count_from_alloc_tres(text: &str) -> u32 {
+    gpu_count_from_tres_map(&parse_tres(text))
+}
+
 fn gpu_count_from_queue_tres(text: &str) -> u32 {
     for part in text.split(',') {
         if part.contains("gpu") {
@@ -477,7 +481,7 @@ fn hidden_command(program: &str) -> Command {
     command
 }
 
-fn run_ssh(settings: &Settings, remote_command: &str) -> Result<String, String> {
+pub fn run_ssh(settings: &Settings, remote_command: &str) -> Result<String, String> {
     let _ssh_guard = SSH_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()

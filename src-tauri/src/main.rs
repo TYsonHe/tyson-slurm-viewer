@@ -3,6 +3,7 @@
 mod config;
 mod monitor;
 mod slurm;
+mod usage;
 
 use config::Settings;
 use monitor::{MonitorService, MonitorStatus};
@@ -208,6 +209,21 @@ async fn fetch_available_nodes(state: State<'_, AppState>) -> Result<Vec<Cluster
         .map_err(|error| format!("后台节点列表线程失败：{error}"))?
 }
 
+#[tauri::command]
+async fn fetch_usage_stats(
+    state: State<'_, AppState>,
+    query: usage::UsageQuery,
+) -> Result<usage::UsageStats, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || usage::fetch_usage_stats(&settings, query))
+        .await
+        .map_err(|error| format!("后台统计线程失败：{error}"))?
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--probe") {
         run_probe();
@@ -251,6 +267,7 @@ fn main() {
             fetch_job_bundle,
             fetch_log_tail,
             fetch_available_nodes,
+            fetch_usage_stats,
             get_monitor_status,
             save_monitor_config,
             set_monitor_enabled,
