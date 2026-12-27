@@ -1444,24 +1444,31 @@ button {
 }
 
 .settings-card {
+  display: flex;
+  flex-direction: column;
   width: min(820px, calc(100vw - 40px));
+  height: min(760px, calc(100vh - 40px));
   max-height: calc(100vh - 40px);
+  overflow: hidden;
 }
 
 .settings-shell {
   display: grid;
   grid-template-columns: 150px minmax(0, 1fr);
   gap: 16px;
-  min-height: 430px;
-  max-height: calc(100vh - 230px);
+  flex: 1 1 auto;
+  min-height: 0;
   margin-top: 10px;
+  overflow: hidden;
 }
 
 .settings-nav {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 0;
   padding-right: 10px;
+  overflow-y: auto;
   border-right: 1px solid var(--border-soft);
 }
 
@@ -1490,8 +1497,9 @@ button {
 
 .settings-panels {
   min-width: 0;
-  padding-right: 4px;
-  overflow: auto;
+  min-height: 0;
+  padding-right: 8px;
+  overflow-y: auto;
 }
 
 .settings-panel {
@@ -1539,7 +1547,10 @@ button {
 }
 
 .settings-card .modal-actions {
+  flex: 0 0 auto;
   margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
 }
 
 .settings-card .scheduler-status-card {
