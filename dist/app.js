@@ -33,6 +33,8 @@
     nodes: ["gpu4038", "gpu4039"],
     job_prefix: "",
     log_lines: 600,
+    auto_refresh_enabled: false,
+    auto_refresh_seconds: 30,
     monitor: {
       enabled: true,
       interval_minutes: 20,
@@ -86,6 +88,8 @@
   let availableNodes = [];
   let availableNodesLoading = false;
   let availableNodesError = "";
+  let currentSettingsTab = "connection";
+  let lastAutoRefreshAt = 0;
 
   const $id = (id) => document.getElementById(id);
   const els = {};
@@ -93,9 +97,9 @@
   function cacheElements() {
     Object.assign(els, {
       autoRefresh: $id("auto-refresh"),
+      autoRefreshLabel: $id("auto-refresh-label"),
       refreshBtn: $id("refresh-btn"),
       settingsBtn: $id("settings-btn"),
-      schedulerBtn: $id("scheduler-btn"),
       schedulerDot: $id("scheduler-dot"),
       nodeFilter: $id("node-filter"),
       prefixFilter: $id("prefix-filter"),
@@ -117,11 +121,11 @@
       logSection: $id("log-section"),
       settingsModal: $id("settings-modal"),
       settingsError: $id("settings-error"),
-      schedulerModal: $id("scheduler-modal"),
-      schedulerClose: $id("scheduler-close"),
+      settingsNav: $id("settings-nav"),
+      settingAutoRefresh: $id("setting-auto-refresh"),
+      settingAutoRefreshSeconds: $id("setting-auto-refresh-seconds"),
       schedulerStatusCard: $id("scheduler-status-card"),
       schedulerInterval: $id("scheduler-interval"),
-      schedulerApply: $id("scheduler-apply"),
       schedulerRefresh: $id("scheduler-refresh"),
       schedulerToggle: $id("scheduler-toggle"),
       schedulerRun: $id("scheduler-run"),
@@ -637,8 +641,7 @@
   }
 
   function populateNodeFilter() {
-    const settings = state.settings || DEFAULT_SETTINGS;
-    const nodes = [ALL_NODES, ...(settings.nodes || [])];
+    const nodes = [ALL_NODES, ...candidateNodeNames()];
     clear(els.nodeFilter);
     for (const node of nodes) {
       const option = document.createElement("option");
@@ -650,10 +653,19 @@
     els.nodeFilter.value = state.nodeFilter;
   }
 
+  function updateAutoRefreshLabel() {
+    const seconds =
+      (state.settings && state.settings.auto_refresh_seconds) ||
+      DEFAULT_SETTINGS.auto_refresh_seconds;
+    els.autoRefreshLabel.textContent = `自动刷新 ${seconds}s`;
+  }
+
   function applySettingsToControls() {
     const settings = state.settings || DEFAULT_SETTINGS;
     els.prefixFilter.value = settings.job_prefix || "";
+    state.autoRefresh = Boolean(settings.auto_refresh_enabled);
     els.autoRefresh.checked = state.autoRefresh;
+    updateAutoRefreshLabel();
     els.stateFilter.value = state.stateFilter;
     els.historyFilter.value = state.historyRange;
     populateNodeFilter();
@@ -822,6 +834,12 @@
 
   function candidateNodeNames() {
     const names = new Set(availableNodes.map((node) => node.name));
+    if (state.settings) {
+      for (const name of state.settings.nodes || []) names.add(name);
+      for (const name of (state.settings.monitor && state.settings.monitor.nodes) || []) {
+        names.add(name);
+      }
+    }
     for (const name of settingsSelectedNodes) names.add(name);
     for (const name of schedulerSelectedNodes) names.add(name);
     return Array.from(names).sort((a, b) => a.localeCompare(b));
@@ -910,6 +928,7 @@
       availableNodesError = errText(error);
     } finally {
       availableNodesLoading = false;
+      populateNodeFilter();
       renderSettingsNodePicker();
       renderSchedulerNodePicker();
     }
@@ -920,7 +939,6 @@
     $id("setting-user").value = settings.user || "";
     $id("setting-port").value = settings.port || 10022;
     $id("setting-identity").value = settings.identity || "";
-    $id("setting-prefix").value = settings.job_prefix || "";
     $id("setting-log-lines").value = settings.log_lines || 600;
     settingsSelectedNodes = new Set(settings.nodes || []);
     settingsNodeQuery = "";
@@ -928,16 +946,52 @@
     renderSettingsNodePicker();
   }
 
+  function fillAutoRefreshForm() {
+    els.settingAutoRefresh.checked = Boolean(state.autoRefresh);
+    const seconds =
+      (state.settings && state.settings.auto_refresh_seconds) ||
+      DEFAULT_SETTINGS.auto_refresh_seconds;
+    els.settingAutoRefreshSeconds.value = seconds;
+  }
+
+  function switchSettingsTab(tab) {
+    currentSettingsTab = tab;
+    document.querySelectorAll(".settings-tab").forEach((button) => {
+      button.classList.toggle("active", button.dataset.settingsTab === tab);
+    });
+    document.querySelectorAll(".settings-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.dataset.settingsPanel === tab);
+    });
+    if (tab === "scheduler") refreshSchedulerStatus();
+    if (tab === "nodes" || tab === "scheduler") loadAvailableNodes();
+  }
+
   function showSettingsError(message) {
     els.settingsError.textContent = message;
     els.settingsError.classList.remove("hidden");
   }
 
-  function openSettings() {
+  function openSettings(tab = "connection") {
     fillSettingsForm(state.settings || DEFAULT_SETTINGS);
+    fillAutoRefreshForm();
+    if (schedulerStatus) {
+      populateSchedulerForm(schedulerStatus);
+    } else {
+      const monitor =
+        (state.settings && state.settings.monitor) || DEFAULT_SETTINGS.monitor;
+      schedulerSelectedNodes = new Set(monitor.nodes || []);
+      schedulerNodeQuery = "";
+      if (els.schedulerNodeSearch) els.schedulerNodeSearch.value = "";
+      els.schedulerInterval.value = monitor.interval_minutes || 20;
+      els.schedulerPrefix.value = monitor.job_prefix || "";
+      schedulerDraftDirty = false;
+      renderSchedulerNodePicker();
+    }
     els.settingsError.classList.add("hidden");
     els.settingsModal.classList.remove("hidden");
+    switchSettingsTab(tab);
     loadAvailableNodes();
+    refreshSchedulerStatus();
   }
 
   function closeSettings() {
@@ -951,8 +1005,15 @@
     const port = Number($id("setting-port").value);
     const identity = $id("setting-identity").value.trim();
     const nodes = Array.from(settingsSelectedNodes);
-    const jobPrefix = $id("setting-prefix").value.trim();
-    const logLines = Math.max(50, Math.min(5000, Number($id("setting-log-lines").value) || 600));
+    const logLines = Math.max(
+      50,
+      Math.min(5000, Number($id("setting-log-lines").value) || 600),
+    );
+    const autoEnabled = els.settingAutoRefresh.checked;
+    const autoSeconds = Number(els.settingAutoRefreshSeconds.value);
+    const monitorMinutes = Number(els.schedulerInterval.value);
+    const monitorNodes = Array.from(schedulerSelectedNodes);
+    const monitorPrefix = els.schedulerPrefix.value.trim();
 
     if (!host || !user) {
       showSettingsError("SSH 主机和用户名不能为空。");
@@ -967,38 +1028,82 @@
       return;
     }
     if (!nodes.length) {
-      showSettingsError("至少填写一个目标节点。");
+      showSettingsError("至少选择一个节点展示。");
       return;
     }
     if (nodes.some((node) => !/^[A-Za-z0-9._-]+$/.test(node))) {
       showSettingsError("节点名只能包含字母、数字、点、下划线和短横线。");
       return;
     }
+    if (!Number.isInteger(autoSeconds) || autoSeconds < 5 || autoSeconds > 3600) {
+      showSettingsError("自动刷新间隔必须是 5 到 3600 之间的整数秒。");
+      return;
+    }
+    if (!Number.isInteger(monitorMinutes) || monitorMinutes < 1 || monitorMinutes > 1440) {
+      showSettingsError("定时检查间隔必须是 1 到 1440 之间的整数分钟。");
+      return;
+    }
+    if (!monitorNodes.length) {
+      showSettingsError("至少选择一个定时监控节点。");
+      return;
+    }
+    if (monitorNodes.some((node) => !/^[A-Za-z0-9._-]+$/.test(node))) {
+      showSettingsError("定时监控节点格式异常。");
+      return;
+    }
 
+    const oldMonitor =
+      (state.settings && state.settings.monitor) || DEFAULT_SETTINGS.monitor;
+    const monitor = {
+      ...oldMonitor,
+      enabled: schedulerStatus ? schedulerStatus.enabled : Boolean(oldMonitor.enabled),
+      interval_minutes: monitorMinutes,
+      nodes: monitorNodes,
+      job_prefix: monitorPrefix,
+    };
     const settings = {
       host,
       user,
       port,
       identity,
       nodes,
-      job_prefix: jobPrefix,
+      job_prefix: (state.settings && state.settings.job_prefix) || "",
       log_lines: logLines,
-      monitor: state.settings.monitor || DEFAULT_SETTINGS.monitor,
+      auto_refresh_enabled: autoEnabled,
+      auto_refresh_seconds: autoSeconds,
+      monitor,
     };
     try {
       const saved = await invoke("save_settings", { settings });
+      const status = await invoke("save_monitor_config", {
+        minutes: monitorMinutes,
+        nodes: monitorNodes,
+        prefix: monitorPrefix,
+      });
       state.settings = saved;
+      state.settings.monitor = {
+        ...(saved.monitor || monitor),
+        enabled: status.enabled,
+        interval_minutes: status.interval_minutes,
+        nodes: status.nodes,
+        job_prefix: status.job_prefix,
+      };
+      state.autoRefresh = autoEnabled;
+      lastAutoRefreshAt = Date.now();
       state.nodeFilter = ALL_NODES;
+      schedulerStatus = status;
+      schedulerDraftDirty = false;
+      populateSchedulerForm(status);
       closeSettings();
       applySettingsToControls();
+      renderScheduler();
       renderAll();
-      showToast("连接设置已保存");
+      showToast("设置已保存");
       await refreshSnapshot({ refreshDetails: true });
     } catch (error) {
       showSettingsError(errText(error));
     }
   }
-
   function showToast(message) {
     els.toast.textContent = message;
     els.toast.classList.remove("hidden");
@@ -1077,7 +1182,7 @@
       dotClass = "error";
     }
     els.schedulerDot.className = `status-dot ${dotClass}`;
-    els.schedulerBtn.title = `应用内定时提醒：${display.label}`;
+    els.settingsBtn.title = `设置 · 应用内定时提醒：${display.label}`;
 
     clear(els.schedulerStatusCard);
     if (!schedulerStatus) {
@@ -1154,11 +1259,10 @@
     if (
       schedulerStatus &&
       !schedulerDraftDirty &&
-      !els.schedulerModal.classList.contains("hidden")
+      !els.settingsModal.classList.contains("hidden")
     ) {
       populateSchedulerForm(schedulerStatus);
     }
-    els.schedulerApply.disabled = schedulerActionPending;
     els.schedulerToggle.disabled = schedulerActionPending;
     els.schedulerRun.disabled = schedulerActionPending;
     els.schedulerTest.disabled = schedulerActionPending;
@@ -1183,67 +1287,6 @@
       schedulerError = errText(error);
     } finally {
       schedulerLoading = false;
-      renderScheduler();
-    }
-  }
-
-  function openScheduler() {
-    schedulerError = "";
-    schedulerDraftDirty = false;
-    els.schedulerModal.classList.remove("hidden");
-    if (schedulerStatus) {
-      populateSchedulerForm(schedulerStatus);
-    } else {
-      const monitor = (state.settings && state.settings.monitor) || DEFAULT_SETTINGS.monitor;
-      schedulerSelectedNodes = new Set(monitor.nodes || []);
-      schedulerNodeQuery = "";
-      els.schedulerNodeSearch.value = "";
-      els.schedulerInterval.value = monitor.interval_minutes || 20;
-      els.schedulerPrefix.value = monitor.job_prefix || "";
-      renderSchedulerNodePicker();
-    }
-    renderScheduler();
-    refreshSchedulerStatus();
-    loadAvailableNodes();
-  }
-
-  function closeScheduler() {
-    els.schedulerModal.classList.add("hidden");
-  }
-
-  async function applySchedulerConfig() {
-    if (!invoke || schedulerActionPending) return;
-    const minutes = Number(els.schedulerInterval.value);
-    const prefix = els.schedulerPrefix.value.trim();
-    const nodes = Array.from(schedulerSelectedNodes);
-    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
-      schedulerError = "检查间隔必须是 1 到 1440 之间的整数分钟。";
-      renderScheduler();
-      return;
-    }
-    if (!nodes.length) {
-      schedulerError = "至少选择一个监控节点。";
-      renderScheduler();
-      return;
-    }
-    if (nodes.some((node) => !/^[A-Za-z0-9._-]+$/.test(node))) {
-      schedulerError = "节点名只能包含字母、数字、点、下划线和短横线。";
-      renderScheduler();
-      return;
-    }
-    schedulerActionPending = true;
-    schedulerError = "";
-    renderScheduler();
-    try {
-      const status = await invoke("save_monitor_config", { minutes, nodes, prefix });
-      schedulerStatus = status;
-      schedulerDraftDirty = false;
-      populateSchedulerForm(status);
-      showToast(`定时提醒已更新：每 ${minutes} 分钟，监控 ${nodes.length} 个节点`);
-    } catch (error) {
-      schedulerError = errText(error);
-    } finally {
-      schedulerActionPending = false;
       renderScheduler();
     }
   }
@@ -1305,32 +1348,28 @@
     });
     els.autoRefresh.addEventListener("change", (event) => {
       state.autoRefresh = Boolean(event.target.checked);
+      lastAutoRefreshAt = Date.now();
       renderStatus();
     });
-    els.settingsBtn.addEventListener("click", openSettings);
+    els.settingsBtn.addEventListener("click", () => openSettings("connection"));
     $id("settings-close").addEventListener("click", closeSettings);
     $id("settings-cancel").addEventListener("click", closeSettings);
     $id("settings-save").addEventListener("click", saveSettingsFromForm);
-    $id("settings-reset").addEventListener("click", () => {
-      fillSettingsForm(DEFAULT_SETTINGS);
-      els.settingsError.classList.add("hidden");
-    });
     els.settingsModal
       .querySelector("[data-close-modal]")
       .addEventListener("click", closeSettings);
 
-    els.schedulerBtn.addEventListener("click", openScheduler);
-    els.schedulerClose.addEventListener("click", closeScheduler);
-    els.schedulerModal
-      .querySelector("[data-close-scheduler]")
-      .addEventListener("click", closeScheduler);
-    els.schedulerApply.addEventListener("click", applySchedulerConfig);
+    els.settingsNav.addEventListener("click", (event) => {
+      const button = event.target.closest(".settings-tab");
+      if (!button) return;
+      switchSettingsTab(button.dataset.settingsTab || "connection");
+    });
     els.schedulerRefresh.addEventListener("click", refreshSchedulerStatus);
     els.schedulerToggle.addEventListener("click", toggleScheduler);
     els.schedulerRun.addEventListener("click", runSchedulerNow);
     els.schedulerTest.addEventListener("click", sendSchedulerTest);
     els.schedulerInterval.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") applySchedulerConfig();
+      if (event.key === "Enter") saveSettingsFromForm();
     });
     els.schedulerInterval.addEventListener("input", () => {
       schedulerDraftDirty = true;
@@ -1346,11 +1385,17 @@
       settingsNodeQuery = event.target.value;
       renderSettingsNodePicker();
     });
-    document.querySelectorAll(".preset-btn").forEach((button) => {
+    document.querySelectorAll(".preset-btn[data-minutes]").forEach((button) => {
       button.addEventListener("click", () => {
         els.schedulerInterval.value = button.dataset.minutes || "20";
         schedulerDraftDirty = true;
         els.schedulerInterval.focus();
+      });
+    });
+    document.querySelectorAll(".auto-preset-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        els.settingAutoRefreshSeconds.value = button.dataset.seconds || "30";
+        els.settingAutoRefreshSeconds.focus();
       });
     });
 
@@ -1404,7 +1449,6 @@
     window.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         closeSettings();
-        closeScheduler();
       } else if (event.key === "F5") {
         event.preventDefault();
         refreshSnapshot({ refreshDetails: false });
@@ -1436,9 +1480,19 @@
     refreshSchedulerStatus();
     setInterval(refreshSchedulerStatus, 5000);
     await refreshSnapshot({ refreshDetails: false });
+    lastAutoRefreshAt = Date.now();
+    loadAvailableNodes();
     setInterval(() => {
-      if (state.autoRefresh) refreshSnapshot({ refreshDetails: false });
-    }, 30000);
+      if (!state.autoRefresh || state.loadingSnapshot) return;
+      const seconds =
+        (state.settings && state.settings.auto_refresh_seconds) ||
+        DEFAULT_SETTINGS.auto_refresh_seconds;
+      const now = Date.now();
+      if (now - lastAutoRefreshAt >= seconds * 1000) {
+        lastAutoRefreshAt = now;
+        refreshSnapshot({ refreshDetails: false });
+      }
+    }, 1000);
   }
 
   if (document.readyState === "loading") {

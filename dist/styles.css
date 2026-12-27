@@ -1443,6 +1443,109 @@ button {
   font-size: 10.5px;
 }
 
+.settings-card {
+  width: min(820px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+}
+
+.settings-shell {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 430px;
+  max-height: calc(100vh - 230px);
+  margin-top: 10px;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 10px;
+  border-right: 1px solid var(--border-soft);
+}
+
+.settings-tab {
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+}
+
+.settings-tab:hover {
+  color: #d8e9fb;
+  background: rgba(64, 119, 178, 0.12);
+}
+
+.settings-tab.active {
+  border-color: rgba(98, 184, 255, 0.28);
+  color: #eaf5ff;
+  font-weight: 600;
+  background: rgba(45, 122, 190, 0.2);
+}
+
+.settings-panels {
+  min-width: 0;
+  padding-right: 4px;
+  overflow: auto;
+}
+
+.settings-panel {
+  display: none;
+}
+
+.settings-panel.active {
+  display: block;
+}
+
+.settings-panel h3 {
+  margin: 0 0 4px;
+  color: #e2effe;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.panel-desc {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.settings-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 14px;
+  color: #d7e6f8;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.settings-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent-strong);
+}
+
+.compact-grid {
+  max-width: 540px;
+  margin-top: 8px;
+}
+
+.settings-card .modal-actions {
+  margin-top: 14px;
+}
+
+.settings-card .scheduler-status-card {
+  margin-top: 2px;
+}
+
 @media (max-width: 1180px) {
   .workspace {
     grid-template-columns: minmax(0, 1fr) minmax(390px, 500px);

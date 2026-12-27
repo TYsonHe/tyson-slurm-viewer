@@ -19,14 +19,13 @@
         <div class="top-actions">
           <label class="auto-refresh">
             <input type="checkbox" id="auto-refresh" />
-            <span>自动刷新 30s</span>
+            <span id="auto-refresh-label">自动刷新 30s</span>
           </label>
           <button id="refresh-btn" class="btn btn-primary">刷新</button>
-          <button id="scheduler-btn" class="btn btn-scheduler">
+          <button id="settings-btn" class="btn btn-scheduler">
             <span id="scheduler-dot" class="status-dot neutral"></span>
-            定时提醒
+            设置
           </button>
-          <button id="settings-btn" class="btn">连接设置</button>
         </div>
       </header>
 
@@ -127,100 +126,123 @@
 
     <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true">
       <div class="modal-backdrop" data-close-modal></div>
-      <div class="modal-card">
+      <div class="modal-card settings-card">
         <div class="modal-head">
-          <h2>连接与节点设置</h2>
+          <h2>设置</h2>
           <button class="icon-btn" id="settings-close" aria-label="关闭">×</button>
         </div>
-        <p class="modal-desc">通过本机 OpenSSH 密钥只读查询同济超算。</p>
-        <div class="form-grid">
-          <label for="setting-host">SSH 主机</label>
-          <input id="setting-host" type="text" autocomplete="off" />
-          <label for="setting-user">SSH 用户</label>
-          <input id="setting-user" type="text" autocomplete="off" />
-          <label for="setting-port">SSH 端口</label>
-          <input id="setting-port" type="number" min="1" max="65535" />
-          <label for="setting-identity">私钥路径</label>
-          <input id="setting-identity" type="text" autocomplete="off" />
-          <label>目标节点</label>
-          <div class="node-picker">
-            <div class="node-picker-toolbar">
-              <input id="setting-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
-              <span id="setting-node-summary" class="node-picker-summary">已选 0 个</span>
-            </div>
-            <div id="setting-node-list" class="node-check-list"></div>
+        <div class="settings-shell">
+          <nav class="settings-nav" id="settings-nav" aria-label="设置分类">
+            <button class="settings-tab active" data-settings-tab="connection">连接设置</button>
+            <button class="settings-tab" data-settings-tab="scheduler">定时提醒</button>
+            <button class="settings-tab" data-settings-tab="auto-refresh">自动刷新</button>
+            <button class="settings-tab" data-settings-tab="nodes">节点展示</button>
+          </nav>
+          <div class="settings-panels">
+            <section class="settings-panel active" data-settings-panel="connection">
+              <h3>SSH 连接</h3>
+              <p class="panel-desc">通过本机 OpenSSH 密钥只读查询同济超算。</p>
+              <div class="form-grid">
+                <label for="setting-host">SSH 主机</label>
+                <input id="setting-host" type="text" autocomplete="off" />
+                <label for="setting-user">SSH 用户</label>
+                <input id="setting-user" type="text" autocomplete="off" />
+                <label for="setting-port">SSH 端口</label>
+                <input id="setting-port" type="number" min="1" max="65535" />
+                <label for="setting-identity">私钥路径</label>
+                <input id="setting-identity" type="text" autocomplete="off" />
+                <label for="setting-log-lines">读取日志行数</label>
+                <input id="setting-log-lines" type="number" min="50" max="5000" step="50" />
+              </div>
+              <p class="hint">只保存私钥路径，不保存私钥内容。</p>
+            </section>
+
+            <section class="settings-panel" data-settings-panel="scheduler">
+              <h3>定时提醒</h3>
+              <p class="panel-desc">由 Tyson Slurm Viewer 在后台用 Rust 定时检查 Slurm 任务并发送 Windows 通知；关闭窗口会隐藏到系统托盘继续运行。</p>
+              <div id="scheduler-status-card" class="scheduler-status-card"></div>
+              <div class="scheduler-form">
+                <label for="scheduler-interval">检查间隔</label>
+                <div class="interval-row">
+                  <input id="scheduler-interval" type="number" min="1" max="1440" step="1" />
+                  <span>分钟</span>
+                  <div class="preset-buttons">
+                    <button class="preset-btn" data-minutes="5">5</button>
+                    <button class="preset-btn" data-minutes="10">10</button>
+                    <button class="preset-btn" data-minutes="20">20</button>
+                    <button class="preset-btn" data-minutes="30">30</button>
+                    <button class="preset-btn" data-minutes="60">60</button>
+                  </div>
+                </div>
+                <label>监控节点</label>
+                <div class="node-picker compact">
+                  <div class="node-picker-toolbar">
+                    <input id="scheduler-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
+                    <span id="scheduler-node-summary" class="node-picker-summary">已选 0 个</span>
+                  </div>
+                  <div id="scheduler-node-list" class="node-check-list"></div>
+                </div>
+                <label for="scheduler-prefix">任务名前缀</label>
+                <input id="scheduler-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />
+              </div>
+              <p class="hint">检查间隔 1–1440 分钟。修改后点击页面底部“保存并应用”。</p>
+              <div class="scheduler-actions">
+                <button id="scheduler-toggle" class="btn">暂停提醒</button>
+                <button id="scheduler-run" class="btn">立即检查</button>
+                <button id="scheduler-test" class="btn">发送测试通知</button>
+                <button id="scheduler-refresh" class="btn">刷新状态</button>
+              </div>
+              <div id="scheduler-error" class="form-error hidden"></div>
+              <p class="hint">关闭窗口只隐藏到系统托盘，右键托盘图标选择“退出 Tyson Slurm Viewer”才会停止提醒。</p>
+            </section>
+
+            <section class="settings-panel" data-settings-panel="auto-refresh">
+              <h3>自动刷新</h3>
+              <p class="panel-desc">控制任务列表的自动刷新行为。</p>
+              <label class="settings-check">
+                <input type="checkbox" id="setting-auto-refresh" />
+                <span>启用自动刷新</span>
+              </label>
+              <div class="form-grid compact-grid">
+                <label for="setting-auto-refresh-seconds">刷新间隔</label>
+                <div class="interval-row">
+                  <input id="setting-auto-refresh-seconds" type="number" min="5" max="3600" step="1" />
+                  <span>秒</span>
+                  <div class="preset-buttons">
+                    <button class="preset-btn auto-preset-btn" data-seconds="10">10</button>
+                    <button class="preset-btn auto-preset-btn" data-seconds="30">30</button>
+                    <button class="preset-btn auto-preset-btn" data-seconds="60">60</button>
+                    <button class="preset-btn auto-preset-btn" data-seconds="120">120</button>
+                    <button class="preset-btn auto-preset-btn" data-seconds="300">300</button>
+                  </div>
+                </div>
+              </div>
+              <p class="hint">支持 5–3600 秒。顶部“自动刷新”复选框会同步此开关。</p>
+            </section>
+
+            <section class="settings-panel" data-settings-panel="nodes">
+              <h3>节点展示</h3>
+              <p class="panel-desc">选择在“节点概览”中展示的 GPU 节点；顶部“节点”筛选始终包含集群全部 GPU 节点。</p>
+              <div class="node-picker">
+                <div class="node-picker-toolbar">
+                  <input id="setting-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
+                  <span id="setting-node-summary" class="node-picker-summary">已选 0 个</span>
+                </div>
+                <div id="setting-node-list" class="node-check-list"></div>
+              </div>
+              <p class="hint">节点列表通过 sinfo 动态读取，可搜索、多选。</p>
+            </section>
           </div>
-          <label for="setting-prefix">默认任务名前缀</label>
-          <input id="setting-prefix" type="text" placeholder="留空显示全部任务" autocomplete="off" />
-          <label for="setting-log-lines">读取日志行数</label>
-          <input id="setting-log-lines" type="number" min="50" max="5000" step="50" />
         </div>
-        <p class="hint">目标节点从集群 GPU 节点列表中选择，可多选；任务名前缀留空表示显示所有任务。</p>
         <div id="settings-error" class="form-error hidden"></div>
         <div class="modal-actions">
-          <button id="settings-reset" class="btn">恢复默认</button>
+          <span class="hint">修改后点击“保存并应用”生效</span>
           <span class="spacer"></span>
           <button id="settings-cancel" class="btn">取消</button>
-          <button id="settings-save" class="btn btn-primary">保存并刷新</button>
+          <button id="settings-save" class="btn btn-primary">保存并应用</button>
         </div>
       </div>
     </div>
-
-    <div id="scheduler-modal" class="modal hidden" role="dialog" aria-modal="true">
-      <div class="modal-backdrop" data-close-scheduler></div>
-      <div class="modal-card scheduler-card">
-        <div class="modal-head">
-          <h2>Windows 定时任务</h2>
-          <button class="icon-btn" id="scheduler-close" aria-label="关闭">×</button>
-        </div>
-        <p class="modal-desc">
-          由 Tyson Slurm Viewer 在后台用 Rust 定时检查 Slurm 任务并发送 Windows 通知；关闭窗口会隐藏到系统托盘继续运行。
-        </p>
-        <div id="scheduler-status-card" class="scheduler-status-card"></div>
-        <div class="scheduler-section">
-          <h3>检查设置</h3>
-          <div class="scheduler-form">
-            <label for="scheduler-interval">检查间隔</label>
-            <div class="interval-row">
-              <input id="scheduler-interval" type="number" min="1" max="1440" step="1" />
-              <span>分钟</span>
-              <div class="preset-buttons">
-                <button class="preset-btn" data-minutes="5">5</button>
-                <button class="preset-btn" data-minutes="10">10</button>
-                <button class="preset-btn" data-minutes="20">20</button>
-                <button class="preset-btn" data-minutes="30">30</button>
-                <button class="preset-btn" data-minutes="60">60</button>
-              </div>
-            </div>
-            <label>监控节点</label>
-            <div class="node-picker compact">
-              <div class="node-picker-toolbar">
-                <input id="scheduler-node-search" type="search" placeholder="搜索节点，例如 gpu40" autocomplete="off" />
-                <span id="scheduler-node-summary" class="node-picker-summary">已选 0 个</span>
-              </div>
-              <div id="scheduler-node-list" class="node-check-list"></div>
-            </div>
-            <label for="scheduler-prefix">任务名前缀</label>
-            <input id="scheduler-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />
-          </div>
-          <p class="hint">检查间隔 1–1440 分钟。修改后点击“保存并应用”。</p>
-          <div class="scheduler-section-actions">
-            <button id="scheduler-apply" class="btn btn-primary">保存并应用</button>
-            <button id="scheduler-refresh" class="btn">刷新状态</button>
-          </div>
-        </div>
-        <div class="scheduler-actions">
-          <button id="scheduler-toggle" class="btn">暂停提醒</button>
-          <button id="scheduler-run" class="btn">立即检查</button>
-          <button id="scheduler-test" class="btn">发送测试通知</button>
-        </div>
-        <div id="scheduler-error" class="form-error hidden"></div>
-        <p class="hint">
-          Windows 10 / 11 系统；关闭窗口只隐藏到系统托盘，右键托盘图标选择“退出 Tyson Slurm Viewer”才会停止提醒。
-        </p>
-      </div>
-    </div>
-
     <div id="toast" class="toast hidden"></div>
     <script src="app.js"></script>
   </body>

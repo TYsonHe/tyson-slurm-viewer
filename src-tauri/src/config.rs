@@ -12,6 +12,8 @@ pub struct Settings {
     pub nodes: Vec<String>,
     pub job_prefix: String,
     pub log_lines: usize,
+    pub auto_refresh_enabled: bool,
+    pub auto_refresh_seconds: u32,
     pub monitor: MonitorSettings,
 }
 
@@ -78,6 +80,8 @@ impl Default for Settings {
             nodes: vec!["gpu4038".to_string(), "gpu4039".to_string()],
             job_prefix: String::new(),
             log_lines: 600,
+            auto_refresh_enabled: false,
+            auto_refresh_seconds: 30,
             monitor: MonitorSettings::default(),
         }
     }
@@ -143,6 +147,7 @@ impl Settings {
         self.nodes = nodes;
         self.job_prefix = self.job_prefix.trim().to_string();
         self.log_lines = self.log_lines.clamp(50, 5000);
+        self.auto_refresh_seconds = self.auto_refresh_seconds.clamp(5, 3600);
         self.monitor.normalize();
     }
 }
