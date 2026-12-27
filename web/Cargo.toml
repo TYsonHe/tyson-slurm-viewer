@@ -1,0 +1,19 @@
+[package]
+name = "tyson-slurm-viewer-web"
+version = "0.1.0"
+edition = "2021"
+description = "Web server for Tyson Slurm Viewer (reuses the desktop app's Slurm query modules)"
+
+[[bin]]
+name = "tyson-slurm-viewer-web"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

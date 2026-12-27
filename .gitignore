@@ -1,6 +1,7 @@
 # Rust / Tauri build output
 /src-tauri/target/
 /src-tauri/gen/
+/web/target/
 
 # Local release artifacts
 /TysonSlurmViewer.exe

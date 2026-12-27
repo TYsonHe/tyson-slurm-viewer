@@ -1,6 +1,6 @@
 [package]
 name = "tyson-slurm-viewer"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Tauri desktop viewer for Tyson Slurm jobs on Tongji HPC nodes"
 

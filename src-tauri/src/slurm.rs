@@ -2,13 +2,20 @@ use crate::config::Settings;
 use chrono::Local;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-static SSH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 进程级“最近一次成功的登录节点覆盖”：key 为 user@host:port，value 为覆盖 IP（None = 直连域名）。
+static LAST_GOOD_LOGIN: OnceLock<Mutex<BTreeMap<String, Option<String>>>> = OnceLock::new();
+
+/// 单次 SSH 尝试的整体超时（秒）。实测快节点命令 ≤3s，慢节点 24s+，8s 足以让超时把慢节点切走。
+const SSH_ATTEMPT_TIMEOUT_SECS: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum HistoryRange {
@@ -481,50 +488,214 @@ fn hidden_command(program: &str) -> Command {
     command
 }
 
-pub fn run_ssh(settings: &Settings, remote_command: &str) -> Result<String, String> {
-    let _ssh_guard = SSH_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if settings.host.trim().is_empty() || settings.user.trim().is_empty() {
-        return Err("SSH 主机或用户名不能为空。".to_string());
-    }
-    if settings.identity.trim().is_empty() {
-        return Err("SSH 私钥路径不能为空。".to_string());
-    }
-    let destination = format!("{}@{}", settings.user, settings.host);
-    let output = hidden_command(&ssh_program())
-        .args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=12",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=2",
-            "-o",
-            "ConnectionAttempts=1",
-            "-o",
-            "LogLevel=ERROR",
-            "-p",
-            &settings.port.to_string(),
-            "-i",
-            &settings.identity,
-            &destination,
-            remote_command,
-        ])
-        .output()
-        .map_err(|e| format!("无法启动 ssh：{e}"))?;
+fn login_host_key(user: &str, host: &str, port: u16) -> String {
+    format!("{user}@{host}:{port}")
+}
 
-    if !output.status.success() {
+/// 解析候选登录节点（Some(ip) = 用 -o HostName= 覆盖，None = 直连域名）。
+/// 顺序：最近成功节点 → 环境变量 / 内置默认 → 直连域名兜底。
+fn build_login_candidates(
+    host: &str,
+    env_hosts: Option<&str>,
+    last_good: Option<&str>,
+) -> Vec<Option<String>> {
+    let valid_host = |item: &str| {
+        !item.is_empty()
+            && item
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-'))
+    };
+    let mut overrides: Vec<String> = env_hosts
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|item| valid_host(item))
+        .map(ToString::to_string)
+        .collect();
+    if overrides.is_empty() && host == "logina.tongji.edu.cn" {
+        // 同济超算 logina 是 DNS 轮询的 4 个登录节点，实测 logina01（.10）慢到 24–40s，
+        // 按实测速度排默认顺序：logina03 → logina02 → logina04 → logina01。
+        overrides = ["192.168.215.15", "192.168.215.14", "192.168.215.19", "192.168.215.10"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
+    let mut list: Vec<Option<String>> = Vec::new();
+    if let Some(last) = last_good {
+        if overrides.iter().any(|ip| ip == last) {
+            list.push(Some(last.to_string()));
+        }
+    }
+    for ip in overrides {
+        if list.iter().any(|item| item.as_deref() == Some(ip.as_str())) {
+            continue;
+        }
+        list.push(Some(ip));
+    }
+    list.push(None);
+    list
+}
+
+fn parse_timeout_secs(text: Option<&str>) -> u64 {
+    text.and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(2, 120))
+        .unwrap_or(SSH_ATTEMPT_TIMEOUT_SECS)
+}
+
+fn ssh_attempt_timeout() -> Duration {
+    let text = std::env::var("TYSON_SLURM_VIEWER_SSH_TIMEOUT_SECS").ok();
+    Duration::from_secs(parse_timeout_secs(text.as_deref()))
+}
+
+#[derive(Debug)]
+struct ProcessOutput {
+    success: bool,
+    status: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// 启动子进程并等待其结束；超时则杀掉，避免慢登录节点把请求堵死。
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<ProcessOutput, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动 ssh：{e}"))?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_thread = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = out_pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = err_pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let deadline = Instant::now() + timeout;
+    let (success, status) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.success(), status.to_string()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // 不 join 读线程：若有子进程遗留的句柄握着管道，join 会等到它们退出，
+                    // 超时返回必须立即完成。读线程会在管道关闭后自行结束。
+                    return Err(format!("SSH 查询超时（{}s）", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 ssh 结束失败：{error}"));
+            }
+        }
+    };
+    Ok(ProcessOutput {
+        success,
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
+}
+
+fn run_ssh_attempt(
+    settings: &Settings,
+    destination: &str,
+    remote_command: &str,
+    login_override: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut command = hidden_command(&ssh_program());
+    let insecure = std::env::var("TYSON_SLURM_VIEWER_INSECURE_HOSTKEY").ok().as_deref() == Some("1");
+    if insecure {
+        // 网页版容器内 OpenSSH 较新但登录节点指纹不固定，显式设置该环境变量时才关闭指纹校验。
+        command.args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+        ]);
+    } else if login_override.is_some() {
+        // 按 IP 覆盖连接时 known_hosts 里没有该 IP 的指纹；accept-new 记录新指纹后照常校验。
+        command.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
+    if let Some(host) = login_override {
+        command.args(["-o", &format!("HostName={host}")]);
+    }
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=6",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "LogLevel=ERROR",
+        "-p",
+        &settings.port.to_string(),
+        "-i",
+        &settings.identity,
+        destination,
+        remote_command,
+    ]);
+    let output = run_with_timeout(command, timeout)?;
+    if !output.success {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(format!("SSH 查询失败（{}）：{}", output.status, detail));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn run_ssh(settings: &Settings, remote_command: &str) -> Result<String, String> {
+    if settings.host.trim().is_empty() || settings.user.trim().is_empty() {
+        return Err("SSH 主机或用户名不能为空。".to_string());
+    }
+    if settings.identity.trim().is_empty() {
+        return Err("SSH 私钥路径不能为空。".to_string());
+    }
+    let user = settings.user.trim();
+    let host = settings.host.trim();
+    let destination = format!("{user}@{host}");
+    let key = login_host_key(user, host, settings.port);
+    let last_good = LAST_GOOD_LOGIN
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .map(|map| map.get(&key).cloned().flatten())
+        .unwrap_or(None);
+    let env_hosts = std::env::var("TYSON_SLURM_VIEWER_LOGIN_HOSTS").ok();
+    let candidates = build_login_candidates(host, env_hosts.as_deref(), last_good.as_deref());
+    let timeout = ssh_attempt_timeout();
+    let mut errors: Vec<String> = Vec::new();
+    for candidate in candidates {
+        let label = candidate.clone().unwrap_or_else(|| host.to_string());
+        match run_ssh_attempt(settings, &destination, remote_command, candidate.as_deref(), timeout) {
+            Ok(stdout) => {
+                if let Ok(mut map) = LAST_GOOD_LOGIN.get_or_init(|| Mutex::new(BTreeMap::new())).lock() {
+                    map.insert(key, candidate);
+                }
+                return Ok(stdout);
+            }
+            Err(error) => errors.push(format!("{label}：{error}")),
+        }
+    }
+    Err(format!("SSH 查询失败：{}", errors.join("；")))
 }
 
 pub fn fetch_snapshot(settings: &Settings, range: HistoryRange) -> Result<Snapshot, String> {
@@ -829,5 +1000,84 @@ mod tests {
         assert!(!validate_job_id("5006470;rm"));
         assert!(validate_node_name("gpu4038"));
         assert!(!validate_node_name("gpu4038;rm"));
+    }
+
+    #[test]
+    fn orders_login_candidates_with_fast_nodes_first() {
+        // 内置默认：logina03（.15）最快，logina01（.10）最慢，直连域名兜底。
+        let list = build_login_candidates("logina.tongji.edu.cn", None, None);
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].as_deref(), Some("192.168.215.15"));
+        assert_eq!(list[3].as_deref(), Some("192.168.215.10"));
+        assert_eq!(list[4], None);
+
+        // 最近成功节点排到最前。
+        let list = build_login_candidates("logina.tongji.edu.cn", None, Some("192.168.215.19"));
+        assert_eq!(list[0].as_deref(), Some("192.168.215.19"));
+        assert_eq!(list[1].as_deref(), Some("192.168.215.15"));
+
+        // 环境变量覆盖内置顺序。
+        let list = build_login_candidates("example.com", Some("10.0.0.2, 10.0.0.3"), None);
+        assert_eq!(
+            list,
+            vec![
+                Some("10.0.0.2".to_string()),
+                Some("10.0.0.3".to_string()),
+                None
+            ]
+        );
+
+        // 未知主机且无环境变量时只直连；非法字符的候选被过滤。
+        assert_eq!(build_login_candidates("example.com", None, None), vec![None]);
+        assert_eq!(
+            build_login_candidates("example.com", Some("10.0.0.2;rm -rf"), None),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn parses_ssh_timeout_setting() {
+        assert_eq!(parse_timeout_secs(None), SSH_ATTEMPT_TIMEOUT_SECS);
+        assert_eq!(parse_timeout_secs(Some("3")), 3);
+        assert_eq!(parse_timeout_secs(Some("9999")), 120);
+        assert_eq!(parse_timeout_secs(Some("1")), 2);
+        assert_eq!(parse_timeout_secs(Some("abc")), SSH_ATTEMPT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn run_with_timeout_kills_hung_process_and_collects_output() {
+        #[cfg(windows)]
+        let mut quick = {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "echo hello"]);
+            command
+        };
+        #[cfg(unix)]
+        let mut quick = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo hello"]);
+            command
+        };
+        let output = run_with_timeout(quick, Duration::from_secs(5)).unwrap();
+        assert!(output.success);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
+
+        #[cfg(windows)]
+        let mut hung = {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+            command
+        };
+        #[cfg(unix)]
+        let mut hung = {
+            let mut command = Command::new("sleep");
+            command.args(["30"]);
+            command
+        };
+        let started = Instant::now();
+        let result = run_with_timeout(hung, Duration::from_millis(500));
+        assert!(result.unwrap_err().contains("超时"));
+        // 超时后立即杀掉，不应等满子进程的 30 秒。
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

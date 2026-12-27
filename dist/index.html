@@ -36,8 +36,8 @@
           <select id="node-filter"></select>
         </div>
         <div class="filter-group">
-          <label for="prefix-filter">任务名前缀（留空 = 全部）</label>
-          <input id="prefix-filter" type="text" placeholder="留空显示全部，例如 tyson" autocomplete="off" />
+          <label for="prefix-filter">任务名搜索（留空 = 全部）</label>
+          <input id="prefix-filter" type="text" placeholder="输入关键词匹配任务名，例如 tyson" autocomplete="off" />
         </div>
         <div class="filter-group">
           <label for="state-filter">状态</label>
@@ -100,7 +100,7 @@
             <div id="empty-state" class="empty-state hidden">
               <div class="empty-icon">⌕</div>
               <strong>没有符合条件的任务</strong>
-              <span>可以切换节点、状态、历史范围，或清空任务名前缀。</span>
+              <span>可以切换节点、状态、历史范围，或清空任务名搜索。</span>
             </div>
           </div>
         </section>
@@ -253,10 +253,10 @@
           <button class="icon-btn" id="usage-close" aria-label="关闭">×</button>
         </div>
         <p class="panel-desc">
-          按工作目录和时间范围统计任务 GPU 分配数量和卡时，并按工作目录或任务名前缀分组。数据来自 Slurm 会计记录。
+          按所选划分方式（按任务名、按工作目录或两者）统计任务 GPU 分配数量和卡时。数据来自 Slurm 会计记录。
         </p>
         <div class="usage-query-grid">
-          <label for="usage-workdir">工作目录</label>
+          <label for="usage-workdir" id="usage-workdir-label">工作目录</label>
           <div class="usage-workdir-row">
             <input id="usage-workdir" type="text" placeholder="/share/home/tjfbb/..." autocomplete="off" />
             <button id="usage-use-current" class="btn">使用当前任务目录</button>
@@ -277,19 +277,14 @@
           </div>
           <label for="usage-group-by">划分方式</label>
           <select id="usage-group-by">
-            <option value="both">工作目录 + 任务名前缀</option>
+            <option value="both">工作目录 + 任务名</option>
             <option value="work_dir">按工作目录</option>
-            <option value="name">按任务名前缀</option>
+            <option value="name">按任务名</option>
           </select>
-          <label for="usage-prefix">任务名前缀筛选</label>
-          <input id="usage-prefix" type="text" placeholder="留空 = 全部任务" autocomplete="off" />
-          <label for="usage-segments">前缀分组段数</label>
-          <div class="interval-row">
-            <input id="usage-segments" type="number" min="1" max="8" step="1" value="3" />
-            <span>段（按 - 分隔，例如 tyson-rd-q1utility）</span>
-          </div>
-          <label>目录匹配</label>
-          <label class="settings-check usage-subdirs-check">
+          <label for="usage-name-query" id="usage-name-query-label">任务名搜索</label>
+          <input id="usage-name-query" type="text" placeholder="输入关键词匹配任务名，留空 = 全部任务" autocomplete="off" />
+          <label id="usage-dir-match-label">目录匹配</label>
+          <label class="settings-check usage-subdirs-check" id="usage-subdirs-label">
             <input type="checkbox" id="usage-subdirs" checked />
             <span>包含子目录</span>
           </label>
@@ -306,6 +301,7 @@
     </div>
 
     <div id="toast" class="toast hidden"></div>
+    <script src="web-bridge.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

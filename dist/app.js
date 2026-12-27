@@ -99,8 +99,7 @@
     time_mode: "quick",
     start: "",
     end: "",
-    name_prefix: "",
-    group_prefix_segments: 3,
+    name_query: "",
     include_subdirs: true,
     group_by: "both",
   };
@@ -161,8 +160,7 @@
       usageStart: $id("usage-start"),
       usageEnd: $id("usage-end"),
       usageGroupBy: $id("usage-group-by"),
-      usagePrefix: $id("usage-prefix"),
-      usageSegments: $id("usage-segments"),
+      usageNameQuery: $id("usage-name-query"),
       usageSubdirs: $id("usage-subdirs"),
       usageRun: $id("usage-run"),
       usageUseCurrent: $id("usage-use-current"),
@@ -286,11 +284,11 @@
 
   function filteredJobs() {
     const jobs = (state.snapshot && state.snapshot.jobs) || [];
-    const prefix = String((state.settings && state.settings.job_prefix) || "")
+    const nameQuery = String((state.settings && state.settings.job_prefix) || "")
       .trim()
       .toLowerCase();
     return jobs.filter((job) => {
-      if (prefix && !String(job.name || "").toLowerCase().startsWith(prefix)) {
+      if (nameQuery && !String(job.name || "").toLowerCase().includes(nameQuery)) {
         return false;
       }
       if (
@@ -702,7 +700,7 @@
     populateNodeFilter();
   }
 
-  async function refreshSnapshot({ refreshDetails = false } = {}) {
+  async function refreshSnapshot({ refreshDetails = false, force = false } = {}) {
     if (!invoke || state.loadingSnapshot) return;
     const seq = ++snapshotSeq;
     state.loadingSnapshot = true;
@@ -710,7 +708,10 @@
     renderStatus();
     renderError();
     try {
-      const snapshot = await invoke("fetch_snapshot", { range: state.historyRange });
+      const snapshot = await invoke("fetch_snapshot", {
+        range: state.historyRange,
+        force,
+      });
       if (seq !== snapshotSeq) return;
       state.snapshot = snapshot || { nodes: [], jobs: [], fetched_at: "" };
       state.loadingSnapshot = false;
@@ -798,14 +799,14 @@
     }
   }
 
-  async function loadJobLogs(jobId) {
+  async function loadJobLogs(jobId, { force = false } = {}) {
     if (!invoke || !jobId) return;
     const seq = ++logSeq;
     state.loadingLogs = true;
     state.logErrors = [];
     renderDetail();
     try {
-      const bundle = await invoke("fetch_job_bundle", { jobId });
+      const bundle = await invoke("fetch_job_bundle", { jobId, force });
       if (seq !== logSeq || jobId !== state.selectedId) return;
       if (bundle.details) state.details = bundle.details;
       state.stdoutLog = bundle.stdout_log === undefined ? null : bundle.stdout_log;
@@ -829,7 +830,8 @@
 
   async function refreshLogs() {
     if (!state.selectedId) return;
-    await loadJobLogs(state.selectedId);
+    // 首次加载可命中后台预取缓存；再次点击“加载日志”强制拉取最新日志。
+    await loadJobLogs(state.selectedId, { force: Boolean(state.logsLoaded) });
   }
 
   async function loadCandidateLog(path) {
@@ -1195,8 +1197,7 @@
     if (usageQuery.start) els.usageStart.value = usageQuery.start;
     if (usageQuery.end) els.usageEnd.value = usageQuery.end;
     els.usageGroupBy.value = usageQuery.group_by || "both";
-    els.usagePrefix.value = usageQuery.name_prefix || "";
-    els.usageSegments.value = String(usageQuery.group_prefix_segments || 3);
+    els.usageNameQuery.value = usageQuery.name_query || "";
     els.usageSubdirs.checked = usageQuery.include_subdirs !== false;
     syncUsageTimeControls();
     syncUsageGroupControls();
@@ -1217,11 +1218,14 @@
 
   function syncUsageGroupControls() {
     const mode = els.usageGroupBy.value || "both";
-    const nameGrouping = mode !== "work_dir";
-    els.usageSegments.disabled = !nameGrouping;
-    els.usageSegments.title = nameGrouping
-      ? ""
-      : "仅按任务名前缀分组时生效";
+    const useDir = mode !== "name";
+    const useName = mode !== "work_dir";
+    $id("usage-workdir-label").classList.toggle("hidden", !useDir);
+    els.usageWorkdir.closest(".usage-workdir-row").classList.toggle("hidden", !useDir);
+    $id("usage-dir-match-label").classList.toggle("hidden", !useDir);
+    $id("usage-subdirs-label").classList.toggle("hidden", !useDir);
+    $id("usage-name-query-label").classList.toggle("hidden", !useName);
+    els.usageNameQuery.classList.toggle("hidden", !useName);
   }
 
   function renderUsage() {
@@ -1241,8 +1245,15 @@
       return;
     }
     if (!usageResult) {
+      const currentMode = els.usageGroupBy.value || "both";
       els.usageResult.append(
-        make("div", "usage-empty", "填写工作目录后点击“开始统计”。"),
+        make(
+          "div",
+          "usage-empty",
+          currentMode === "name"
+            ? "填写任务名前缀（可留空）后点击“开始统计”。"
+            : "填写工作目录后点击“开始统计”。",
+        ),
       );
       return;
     }
@@ -1260,12 +1271,14 @@
     addStat("峰值 GPU", String(stats.peak_gpu || 0));
     els.usageResult.append(summary);
     const mode = stats.group_by || usageQuery.group_by || "both";
+    const showDir = mode === "work_dir" || mode === "both";
+    const showName = mode === "name" || mode === "both";
     const modeLabel =
       mode === "work_dir"
         ? "按工作目录"
         : mode === "name"
-          ? `按任务名前 ${usageQuery.group_prefix_segments} 段`
-          : `工作目录 + 任务名前 ${usageQuery.group_prefix_segments} 段`;
+          ? "按任务名"
+          : "工作目录 + 任务名";
     const rangeMode = stats.range_mode || usageQuery.time_mode || "quick";
     const timeLabel =
       stats.range_start && stats.range_end
@@ -1273,23 +1286,21 @@
           ? `${stats.range_start} 至 ${stats.range_end}`
           : `近 ${stats.days} 天（${stats.range_start} 至 ${stats.range_end}）`
         : `近 ${stats.days} 天`;
-    els.usageResult.append(
-      make(
-        "div",
-        "usage-result-meta",
-        `工作目录：${stats.work_dir} · 时间范围：${timeLabel} · 划分方式：${modeLabel}`,
-      ),
-    );
+    const metaParts = [];
+    if (showDir) metaParts.push(`工作目录：${stats.work_dir}`);
+    if (showName && stats.name_query) metaParts.push(`任务名搜索：${stats.name_query}`);
+    metaParts.push(`时间范围：${timeLabel}`, `划分方式：${modeLabel}`);
+    els.usageResult.append(make("div", "usage-result-meta", metaParts.join(" · ")));
 
-    const showDir = mode === "work_dir" || mode === "both";
-    const showName = mode === "name" || mode === "both";
     const wrap = make("div", "usage-table-wrap");
     if (!Array.isArray(stats.groups) || !stats.groups.length) {
       wrap.append(
         make(
           "div",
           "usage-empty",
-          "该工作目录在所选时间范围内没有匹配的 GPU 任务。",
+          mode === "name"
+            ? "所选时间范围内没有匹配的 GPU 任务。"
+            : "该工作目录在所选时间范围内没有匹配的 GPU 任务。",
         ),
       );
     } else {
@@ -1298,7 +1309,7 @@
       const headRow = document.createElement("tr");
       const headers = [];
       if (showDir) headers.push("工作目录");
-      if (showName) headers.push("任务名前缀");
+      if (showName) headers.push("任务名");
       headers.push("任务数", "GPU 数量", "GPU 卡时", "峰值 GPU");
       for (const label of headers) {
         headRow.append(make("th", "", label));
@@ -1309,7 +1320,7 @@
       for (const group of stats.groups) {
         const tr = document.createElement("tr");
         if (showDir) tr.append(make("td", "", group.work_dir || ""));
-        if (showName) tr.append(make("td", "", group.prefix || ""));
+        if (showName) tr.append(make("td", "", group.job_name || ""));
         tr.append(
           make("td", "", String(group.job_count)),
           make("td", "", String(group.gpu_alloc_total)),
@@ -1339,7 +1350,9 @@
     fillUsageForm();
     els.usageModal.classList.remove("hidden");
     renderUsage();
-    if (!usageResult && els.usageWorkdir.value.trim()) runUsageStats();
+    if (!usageResult && els.usageGroupBy.value !== "name" && els.usageWorkdir.value.trim()) {
+      runUsageStats();
+    }
   }
 
   function closeUsage() {
@@ -1361,16 +1374,22 @@
 
   async function runUsageStats() {
     if (!invoke || usageLoading) return;
-    const workDir = els.usageWorkdir.value.trim();
+    const groupBy = els.usageGroupBy.value || "both";
+    if (!["work_dir", "name", "both"].includes(groupBy)) {
+      usageError = "划分方式无效。";
+      renderUsage();
+      return;
+    }
+    const useDir = groupBy !== "name";
+    const useName = groupBy !== "work_dir";
+    const workDir = useDir ? els.usageWorkdir.value.trim() : "";
     const timeMode = els.usageDays.value === "custom" ? "custom" : "quick";
     let days = timeMode === "quick" ? Number(els.usageDays.value) : (usageQuery.days || 7);
     let startValue = "";
     let endValue = "";
-    const prefix = els.usagePrefix.value.trim();
-    const segments = Number(els.usageSegments.value);
-    const includeSubdirs = Boolean(els.usageSubdirs.checked);
-    const groupBy = els.usageGroupBy.value || "both";
-    if (!workDir || !workDir.startsWith("/")) {
+    const nameQuery = useName ? els.usageNameQuery.value.trim() : "";
+    const includeSubdirs = useDir ? Boolean(els.usageSubdirs.checked) : false;
+    if (useDir && (!workDir || !workDir.startsWith("/"))) {
       usageError = "请填写以 / 开头的绝对工作目录，例如 /share/home/tjfbb/...";
       renderUsage();
       return;
@@ -1403,23 +1422,12 @@
       }
       if (!Number.isInteger(days) || days < 1 || days > 90) days = 7;
     }
-    if (groupBy !== "work_dir" && (!Number.isInteger(segments) || segments < 1 || segments > 8)) {
-      usageError = "前缀分组段数必须是 1 到 8 之间的整数。";
-      renderUsage();
-      return;
-    }
-    if (!["work_dir", "name", "both"].includes(groupBy)) {
-      usageError = "划分方式无效。";
-      renderUsage();
-      return;
-    }
     usageQuery.work_dir = workDir;
     usageQuery.days = days;
     usageQuery.time_mode = timeMode;
     usageQuery.start = startValue;
     usageQuery.end = endValue;
-    usageQuery.name_prefix = prefix;
-    usageQuery.group_prefix_segments = segments;
+    usageQuery.name_query = nameQuery;
     usageQuery.include_subdirs = includeSubdirs;
     usageQuery.group_by = groupBy;
     usageLoading = true;
@@ -1432,8 +1440,7 @@
           days,
           start: timeMode === "custom" ? startValue : null,
           end: timeMode === "custom" ? endValue : null,
-          name_prefix: prefix,
-          group_prefix_segments: segments,
+          name_query: nameQuery,
           include_subdirs: includeSubdirs,
           group_by: groupBy,
         },
@@ -1678,7 +1685,8 @@
   }
   function bindEvents() {
     els.refreshBtn.addEventListener("click", () => {
-      refreshSnapshot({ refreshDetails: false });
+      // 手动点“刷新”要最新数据，跳过缓存同步拉取。
+      refreshSnapshot({ refreshDetails: false, force: true });
     });
     els.autoRefresh.addEventListener("change", (event) => {
       state.autoRefresh = Boolean(event.target.checked);
@@ -1703,7 +1711,7 @@
     els.usageWorkdir.addEventListener("keydown", (event) => {
       if (event.key === "Enter") runUsageStats();
     });
-    els.usagePrefix.addEventListener("keydown", (event) => {
+    els.usageNameQuery.addEventListener("keydown", (event) => {
       if (event.key === "Enter") runUsageStats();
     });
     for (const input of [els.usageStart, els.usageEnd]) {

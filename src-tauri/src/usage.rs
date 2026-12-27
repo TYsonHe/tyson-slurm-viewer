@@ -12,8 +12,7 @@ pub struct UsageQuery {
     pub start: Option<String>,
     #[serde(default)]
     pub end: Option<String>,
-    pub name_prefix: String,
-    pub group_prefix_segments: u32,
+    pub name_query: String,
     pub include_subdirs: bool,
     #[serde(default = "default_group_by")]
     pub group_by: String,
@@ -26,7 +25,7 @@ fn default_group_by() -> String {
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageGroup {
     pub work_dir: String,
-    pub prefix: String,
+    pub job_name: String,
     pub job_count: usize,
     pub gpu_alloc_total: u64,
     pub gpu_hours: f64,
@@ -36,6 +35,7 @@ pub struct UsageGroup {
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageStats {
     pub work_dir: String,
+    pub name_query: String,
     pub days: u32,
     pub range_mode: String,
     pub range_start: String,
@@ -167,15 +167,6 @@ fn clip_records_to_range(
     });
 }
 
-pub fn job_prefix(name: &str, segments: u32) -> String {
-    let parts: Vec<&str> = name.split('-').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty() {
-        return name.to_string();
-    }
-    let take = (segments.max(1) as usize).min(parts.len());
-    parts[..take].join("-")
-}
-
 fn normalize_dir(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed == "/" {
@@ -197,7 +188,7 @@ fn parse_usage_records(text: &str, query: &UsageQuery) -> Vec<UsageRecord> {
         return Vec::new();
     };
     let wanted_dir = normalize_dir(&query.work_dir);
-    let prefix_lower = query.name_prefix.trim().to_lowercase();
+    let name_query = query.name_query.trim().to_lowercase();
     let mut records = Vec::new();
 
     for line in lines.iter().skip(header_index + 1) {
@@ -221,10 +212,11 @@ fn parse_usage_records(text: &str, query: &UsageQuery) -> Vec<UsageRecord> {
         if gpus == 0 {
             continue;
         }
-        if !prefix_lower.is_empty() && !job_name.to_lowercase().starts_with(&prefix_lower) {
+        if !name_query.is_empty() && !job_name.to_lowercase().contains(&name_query) {
             continue;
         }
-        let dir_matches = work_dir == wanted_dir
+        let dir_matches = wanted_dir.is_empty()
+            || work_dir == wanted_dir
             || (query.include_subdirs
                 && work_dir.starts_with(&(format!("{wanted_dir}/"))));
         if !dir_matches {
@@ -298,18 +290,17 @@ fn aggregate_usage(
     let mode = query.group_by.as_str();
     let mut grouped: BTreeMap<(String, String), Vec<UsageRecord>> = BTreeMap::new();
     for record in &records {
-        let prefix = job_prefix(&record.job_name, query.group_prefix_segments);
         let key = match mode {
             "work_dir" => (record.work_dir.clone(), String::new()),
-            "name" => (String::new(), prefix),
-            _ => (record.work_dir.clone(), prefix),
+            "name" => (String::new(), record.job_name.clone()),
+            _ => (record.work_dir.clone(), record.job_name.clone()),
         };
         grouped.entry(key).or_default().push(record.clone());
     }
 
     let mut groups: Vec<UsageGroup> = grouped
         .into_iter()
-        .map(|((work_dir, prefix), items)| {
+        .map(|((work_dir, job_name), items)| {
             let gpu_alloc_total: u64 = items.iter().map(|record| record.gpus as u64).sum();
             let gpu_hours: f64 = items
                 .iter()
@@ -318,7 +309,7 @@ fn aggregate_usage(
             let peak_gpu = peak_gpu(&items, now);
             UsageGroup {
                 work_dir,
-                prefix,
+                job_name,
                 job_count: items.len(),
                 gpu_alloc_total,
                 gpu_hours,
@@ -332,11 +323,12 @@ fn aggregate_usage(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.gpu_alloc_total.cmp(&a.gpu_alloc_total))
             .then_with(|| a.work_dir.cmp(&b.work_dir))
-            .then_with(|| a.prefix.cmp(&b.prefix))
+            .then_with(|| a.job_name.cmp(&b.job_name))
     });
 
     UsageStats {
         work_dir: normalize_dir(&query.work_dir),
+        name_query: query.name_query.clone(),
         days: query.days,
         range_mode: range.mode.clone(),
         range_start: range.start.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -350,21 +342,34 @@ fn aggregate_usage(
     }
 }
 
-pub fn fetch_usage_stats(settings: &Settings, query: UsageQuery) -> Result<UsageStats, String> {
-    let work_dir = normalize_dir(&query.work_dir);
-    if work_dir.is_empty() || !work_dir.starts_with('/') {
-        return Err("工作目录必须是绝对路径，例如 /share/home/tjfbb/...".to_string());
-    }
+fn normalize_query(query: UsageQuery) -> Result<UsageQuery, String> {
     let mut normalized = query;
-    normalized.work_dir = work_dir;
-    normalized.name_prefix = normalized.name_prefix.trim().to_string();
-    normalized.group_prefix_segments = normalized.group_prefix_segments.clamp(1, 8);
     normalized.group_by = match normalized.group_by.trim().to_lowercase().as_str() {
         "work_dir" | "workdir" | "dir" => "work_dir",
         "name" | "prefix" | "job" => "name",
         _ => "both",
     }
     .to_string();
+    normalized.name_query = normalized.name_query.trim().to_string();
+    if normalized.group_by == "work_dir" {
+        // 只按工作目录划分时，不使用任务名搜索。
+        normalized.name_query.clear();
+    }
+    if normalized.group_by == "name" {
+        // 只按任务名划分时，不使用工作目录。
+        normalized.work_dir.clear();
+    } else {
+        let work_dir = normalize_dir(&normalized.work_dir);
+        if work_dir.is_empty() || !work_dir.starts_with('/') {
+            return Err("工作目录必须是绝对路径，例如 /share/home/tjfbb/...".to_string());
+        }
+        normalized.work_dir = work_dir;
+    }
+    Ok(normalized)
+}
+
+pub fn fetch_usage_stats(settings: &Settings, query: UsageQuery) -> Result<UsageStats, String> {
+    let normalized = normalize_query(query)?;
 
     let now = Local::now().naive_local();
     let range = resolve_usage_range(&normalized, now)?;
@@ -410,12 +415,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_slurm_elapsed_and_prefix() {
+    fn parses_slurm_elapsed() {
         assert_eq!(parse_elapsed_seconds("01:30:00"), Some(5400.0));
         assert_eq!(parse_elapsed_seconds("2-03:04:05"), Some(183845.0));
-        assert_eq!(job_prefix("tyson-rd-q1utility-online", 3), "tyson-rd-q1utility");
-        assert_eq!(job_prefix("tyson-rd-q1utility-online", 2), "tyson-rd");
-        assert_eq!(job_prefix("single", 3), "single");
     }
 
     #[test]
@@ -425,8 +427,7 @@ mod tests {
             days: 7,
             start: None,
             end: None,
-            name_prefix: String::new(),
-            group_prefix_segments: 3,
+            name_query: String::new(),
             include_subdirs: true,
             group_by: "name".to_string(),
         };
@@ -443,9 +444,9 @@ mod tests {
         assert!((stats.gpu_hours - 11.0).abs() < 1e-9);
         assert_eq!(stats.peak_gpu, 5);
         assert_eq!(stats.groups.len(), 2);
-        assert_eq!(stats.groups[0].prefix, "tyson-rd-b");
+        assert_eq!(stats.groups[0].job_name, "tyson-rd-b");
         assert_eq!(stats.groups[0].gpu_hours, 8.0);
-        assert_eq!(stats.groups[1].prefix, "tyson-rd-a");
+        assert_eq!(stats.groups[1].job_name, "tyson-rd-a");
         assert_eq!(stats.groups[1].gpu_alloc_total, 3);
         assert_eq!(stats.groups[1].peak_gpu, 3);
     }
@@ -457,8 +458,7 @@ mod tests {
             days: 7,
             start: None,
             end: None,
-            name_prefix: String::new(),
-            group_prefix_segments: 3,
+            name_query: String::new(),
             include_subdirs: true,
             group_by: group_by.to_string(),
         };
@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(by_dir.groups.len(), 2);
         let group_a = by_dir.groups.iter().find(|group| group.work_dir == "/share/work/a").unwrap();
         assert_eq!(group_a.job_count, 2);
-        assert_eq!(group_a.prefix, "");
+        assert_eq!(group_a.job_name, "");
         assert_eq!(group_a.gpu_alloc_total, 2);
         assert!((group_a.gpu_hours - 3.0).abs() < 1e-9);
         assert_eq!(group_a.peak_gpu, 1);
@@ -486,11 +486,11 @@ mod tests {
         assert!(both
             .groups
             .iter()
-            .any(|group| group.work_dir == "/share/work/a" && group.prefix == "tyson-rd-a"));
+            .any(|group| group.work_dir == "/share/work/a" && group.job_name == "tyson-rd-a"));
         assert!(both
             .groups
             .iter()
-            .any(|group| group.work_dir == "/share/work/b" && group.prefix == "tyson-rd-a"));
+            .any(|group| group.work_dir == "/share/work/b" && group.job_name == "tyson-rd-a"));
     }
 
     #[test]
@@ -507,8 +507,7 @@ mod tests {
             days: 7,
             start: Some("2026-12-27T10:00:00".to_string()),
             end: Some("2026-12-27T12:00:00".to_string()),
-            name_prefix: String::new(),
-            group_prefix_segments: 3,
+            name_query: String::new(),
             include_subdirs: true,
             group_by: "name".to_string(),
         };
@@ -540,5 +539,97 @@ mod tests {
             ..query
         };
         assert!(resolve_usage_range(&invalid, now).is_err());
+    }
+
+    #[test]
+    fn normalize_query_scopes_fields_by_grouping_mode() {
+        let make = |group_by: &str, work_dir: &str, name_query: &str| UsageQuery {
+            work_dir: work_dir.to_string(),
+            days: 7,
+            start: None,
+            end: None,
+            name_query: name_query.to_string(),
+            include_subdirs: true,
+            group_by: group_by.to_string(),
+        };
+
+        let by_name = normalize_query(make("name", "/should/be/ignored", "tyson")).unwrap();
+        assert_eq!(by_name.group_by, "name");
+        assert_eq!(by_name.work_dir, "");
+        assert_eq!(by_name.name_query, "tyson");
+        assert!(normalize_query(make("name", "", "")).is_ok());
+
+        let by_dir = normalize_query(make("work_dir", "/share/work/", "tyson")).unwrap();
+        assert_eq!(by_dir.group_by, "work_dir");
+        assert_eq!(by_dir.work_dir, "/share/work");
+        assert_eq!(by_dir.name_query, "");
+
+        let both = normalize_query(make("both", "/share/work", " tyson ")).unwrap();
+        assert_eq!(both.work_dir, "/share/work");
+        assert_eq!(both.name_query, "tyson");
+
+        assert!(normalize_query(make("both", "", "tyson")).is_err());
+        assert!(normalize_query(make("work_dir", "relative/path", "")).is_err());
+    }
+
+    #[test]
+    fn name_grouping_uses_full_job_name_across_work_dirs() {
+        let query = UsageQuery {
+            work_dir: String::new(),
+            days: 7,
+            start: None,
+            end: None,
+            name_query: "tyson".to_string(),
+            include_subdirs: true,
+            group_by: "name".to_string(),
+        };
+        let records = vec![
+            record("/share/work/a", "tyson-rd-q1utility-online", 1, 1.0, "2026-12-27T10:00:00", "2026-12-27T11:00:00"),
+            record("/share/work/b", "tyson-rd-q1utility-online", 1, 2.0, "2026-12-27T10:30:00", "2026-12-27T12:30:00"),
+            record("/share/work/b", "tyson-rd-q1utility-offline", 2, 1.0, "2026-12-27T12:00:00", "2026-12-27T13:00:00"),
+        ];
+        let now = NaiveDateTime::parse_from_str("2026-12-27T14:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let range = resolve_usage_range(&query, now).unwrap();
+        let stats = aggregate_usage(records, &query, &range, now);
+        assert_eq!(stats.work_dir, "");
+        assert_eq!(stats.name_query, "tyson");
+        assert_eq!(stats.groups.len(), 2);
+        let online = stats
+            .groups
+            .iter()
+            .find(|group| group.job_name == "tyson-rd-q1utility-online")
+            .unwrap();
+        assert_eq!(online.work_dir, "");
+        assert_eq!(online.job_count, 2);
+        assert_eq!(online.gpu_alloc_total, 2);
+        assert!((online.gpu_hours - 3.0).abs() < 1e-9);
+        assert_eq!(online.peak_gpu, 2);
+        assert!(stats
+            .groups
+            .iter()
+            .any(|group| group.job_name == "tyson-rd-q1utility-offline"));
+    }
+
+    #[test]
+    fn name_query_matches_substring_case_insensitively() {
+        let query = UsageQuery {
+            work_dir: String::new(),
+            days: 7,
+            start: None,
+            end: None,
+            name_query: "Q1UTILITY".to_string(),
+            include_subdirs: false,
+            group_by: "name".to_string(),
+        };
+        let text = "JobID|JobName|State|WorkDir|AllocTRES|Elapsed|Start|End|NodeList|Partition|ExitCode\n\
+1|tyson-rd-q1utility-online|COMPLETED|/share/a|billing=1,cpu=1,gres/gpu:l40=1,gres/gpu=1|01:00:00|2026-12-27T10:00:00|2026-12-27T11:00:00|gpu4038|L40-fbb|0:0\n\
+2|tyson-rd-other|COMPLETED|/share/a|billing=1,cpu=1,gres/gpu:l40=1,gres/gpu=1|01:00:00|2026-12-27T10:00:00|2026-12-27T11:00:00|gpu4038|L40-fbb|0:0\n\
+3|q1utility-tail|COMPLETED|/share/b|billing=1,cpu=1,gres/gpu:l40=1,gres/gpu=1|01:00:00|2026-12-27T10:00:00|2026-12-27T11:00:00|gpu4038|L40-fbb|0:0\n";
+        let records = parse_usage_records(text, &query);
+        assert_eq!(records.len(), 2);
+        assert!(records
+            .iter()
+            .all(|record| record.job_name.to_lowercase().contains("q1utility")));
+        assert!(records.iter().any(|record| record.job_name == "q1utility-tail"));
     }
 }

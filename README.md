@@ -34,12 +34,12 @@ Start-Process .\TysonSlurmViewer.exe
 
 点击顶部 **“使用统计”** 打开统计页面：
 
-- 输入某个 Slurm 工作目录（支持“使用当前任务目录”快捷填充）
 - 选择时间范围：近 24 小时 / 近 7 天 / 近 30 天，或选择 **自定义时间** 后手动填写开始和结束时间（精确到时分秒，最长 90 天）
-- 选择划分方式：**按工作目录**、**按任务名前缀**、**工作目录 + 任务名前缀**（默认）
-- 可选任务名前缀筛选，例如 `tyson`
-- 设置前缀分组段数：仅在按任务名前缀分组时生效；按任务名中的 `-` 分段，默认前 3 段，例如 `tyson-rd-q1utility-online` 归为 `tyson-rd-q1utility`
-- 可选择是否包含子目录
+- 选择划分方式，界面只显示该方式需要的输入：
+  - **按任务名**：只需填写“任务名搜索”（输入关键词匹配任务名任意位置，不区分大小写，例如 `q1utility`；留空 = 全部任务）；**不需要工作目录**
+  - **按工作目录**：只需填写工作目录（支持“使用当前任务目录”快捷填充）并选择是否包含子目录；**不使用任务名搜索**
+  - **工作目录 + 任务名**（默认）：同时使用工作目录和任务名搜索
+- 按任务名分组时按**完整任务名**分组（不再按 `-` 截取前 N 段）
 
 统计结果包含：
 
@@ -47,7 +47,7 @@ Start-Process .\TysonSlurmViewer.exe
 - **GPU 数量（卡次）**：各任务分配 GPU 数之和
 - **GPU 卡时**：`GPU 数 × 运行小时` 的总和
 - **峰值 GPU**：按任务起止时间计算的最高并发 GPU 数
-- **分组结果表**：根据所选划分方式显示工作目录、任务名前缀及其任务数、GPU 数量、GPU 卡时、峰值 GPU
+- **分组结果表**：根据所选划分方式显示工作目录、任务名及其任务数、GPU 数量、GPU 卡时、峰值 GPU
 
 数据来自 Slurm `sacct` 会计记录。统计所选时间范围内与任务起止时间重叠的部分：GPU 卡时按 GPU 数 × 区间内运行小时计算，峰值 GPU 按区间内的并发 GPU 计算；运行中任务统计至当前时间，统计包含所有已分配 GPU 的任务状态。
 
@@ -81,7 +81,7 @@ Start-Process .\TysonSlurmViewer.exe
 - **统一设置页面**：顶部“设置”打开一个页面，左侧分为“连接设置”“定时提醒”“自动刷新”“节点展示”四个标签
 - **动态节点选择**：通过 `sinfo -N -h -o '%N|%P|%t|%G'` 获取集群全部 GPU 节点；顶部“节点”筛选始终列出全部 GPU 节点；在“设置 → 节点展示”中选择节点概览展示哪些节点
 - **节点概览**：在“节点展示”中所选节点的状态、GPU 已分配/总数、CPU 已分配/总数、节点原因
-- **任务筛选**：按节点、任务名前缀、状态和近 24 小时 / 近 7 天历史筛选。任务名前缀默认为空，表示显示全部任务；填入 `tyson` 则只显示 `tyson` 开头的任务
+- **任务筛选**：按节点、任务名搜索、状态和近 24 小时 / 近 7 天历史筛选。任务名搜索默认为空，表示显示全部任务；填入关键词（例如 `tyson` 或 `q1utility`）则显示任务名包含该关键词的任务（不区分大小写）
 - **任务列表**：状态、任务号、任务名、节点、GPU 数、已用时间、开始时间；点击行查看详情
 - **详情面板**：状态、节点、分区、CPU/GPU、用时/时限、开始/结束、退出码、工作目录、提交命令或脚本
 - **日志查看**：
@@ -155,10 +155,57 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 
 本仓库提交完整源码、构建脚本和文档，编译产物不纳入 Git：
 
-- GitHub Releases 提供 `TysonSlurmViewer-v0.3.1-win10-win11.zip`，内含 exe 和本说明
+- 本地打包 `TysonSlurmViewer-v0.3.2-win10-win11.zip`（本次更新，尚未上传 GitHub）；GitHub Releases 当前最新为 `v0.3.1`
 - 本地运行 `build.ps1` 会在项目根目录生成 `TysonSlurmViewer.exe`
 - `dist/`、`src-tauri/`、`build.ps1`、`Cargo.lock` 构成完整可重建源码
 - 构建中间目录 `src-tauri/target` 不纳入 Git，重新编译时会自动生成
+
+## 网页版（2026-12-27）
+
+已部署到实验室服务器，浏览器直接打开：
+
+- **http://10.60.150.74:18085**
+- 运维面板入口：http://10.60.150.74:18080 → 「站点」组 → **Slurm 查看器**
+
+网页版复用同一套前端页面（`dist/`）与只读 Slurm 查询逻辑：
+
+- `dist/web-bridge.js`：在浏览器里把原来的 Tauri `invoke` 映射到同源 `/api/invoke`；在桌面版中检测到 `window.__TAURI__.core` 时不做任何事。
+- `web/`：Rust Web 后端（标准库 HTTP 服务，复用 `src-tauri/src/{config,slurm,usage}.rs`），提供静态文件、`/api/invoke`、`/api/health` 和 `/api/cache/status`。
+- 服务器部署：**Docker 容器 `tyson-slurm-viewer-web`**（镜像 `tyson-slurm-viewer-web:latest`，基于 `alpine:3.20` + `openssh-client`），compose 目录 `/root/tyson-slurm-viewer/`（`Dockerfile`、`docker-compose.yml`、`dist/`、`data/settings.json`）；监听 `0.0.0.0:18085`，`restart: unless-stopped`，healthcheck 走 `/api/health`。
+- 容器挂载：`./data:/opt/tyson-slurm-viewer/data`（设置可写，页面保存会写 `data/settings.json`）、`/root/.ssh/id_ed25519_tongji:/root/.ssh/id_ed25519_tongji:ro`。
+- 服务器到超算使用专用 SSH 密钥 `/root/.ssh/id_ed25519_tongji`（公钥已加入超算 `tjfbb` 的 `authorized_keys`）；`TYSON_SLURM_VIEWER_INSECURE_HOSTKEY=1` 仅用于网页版跳过轮询登录节点的主机指纹校验。
+- 网页版差异：SSH 主机/用户/端口/私钥路径由服务器固定（设置页只读）；Windows 桌面通知与定时提醒在网页版中隐藏（`get_monitor_status` 返回未启用）；自动刷新默认开启 30 秒。
+- 只读查询命令与桌面版一致（`squeue`、`sacct`、`scontrol`、`sinfo`、`tail`、`find`），不会提交、取消或修改任何 Slurm 作业。
+
+重新构建（Windows 上交叉编译 Linux musl 静态二进制，需 `rustup target add x86_64-unknown-linux-musl`）：
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\web\build-web.ps1
+powershell.exe -ExecutionPolicy Bypass -File .\web\deploy-web.ps1
+```
+
+`deploy-web.ps1` 会把二进制和 `dist/` 上传到 `/root/tyson-slurm-viewer/`，然后执行 `docker-compose up -d --build` 重建并启动容器（`data/settings.json` 与 SSH 密钥不会被覆盖）。
+
+### 性能优化（2026-12-27）
+
+针对“读取任务详情慢”（服务器到部分登录节点的 SSH 会话慢至 24–40s），桌面版和网页版一起做了四项优化：
+
+1. **登录节点优选与自动切换**：`logina.tongji.edu.cn` 的 DNS 轮询 4 个登录节点，实测速度 logina03（.15）约 0.75s、logina02（.14）2.4s、logina04（.19）0.8–11s、logina01（.10）24–40s。SSH 默认按 `.15 → .14 → .19 → .10` 顺序尝试，失败或超时自动换下一个，最后回退直连域名；记住最近成功的节点优先复用。可用环境变量 `TYSON_SLURM_VIEWER_LOGIN_HOSTS`（逗号分隔 IP）覆盖候选顺序。
+2. **后台缓存 + 懒加载（网页版）**：后台线程每 120 秒拉一次节点列表和 active / 24h / 7d 三个范围的快照；每个范围保留 **12 份**快照（内存环形 + 磁盘 `data/cache/snapshots/`，容器重启后自动恢复）。API 先返回最新缓存，后台异步刷新，只有冷启动才同步等待；手动点“刷新”按钮强制拉新。可用 `TYSON_SLURM_VIEWER_CACHE_INTERVAL`（默认 120 秒）、`TYSON_SLURM_VIEWER_CACHE_KEEP`（默认 12，至少 10）调整。
+3. **详情 / 日志预取 + 缓存（网页版）**：后台预取活跃任务的详情与日志 bundle（各保留 20 份，内存 + 磁盘 `data/cache/details|bundles/`），点开活跃任务基本即时；再次点击“加载日志”强制拉取最新日志。single-flight 去重，避免后台与请求重复拉取。
+4. **并发 SSH + 超时取消**：去掉全局 SSH 串行锁，不同请求并发执行、互不阻塞；单次 SSH 尝试 8 秒超时（`TYSON_SLURM_VIEWER_SSH_TIMEOUT_SECS` 可调）自动终止并切换登录节点；网页前端请求 30 秒未返回自动取消（`web-bridge.js` 的 AbortController）。
+
+缓存状态接口：`GET /api/cache/status`（各范围快照份数与磁盘文件数、详情 / 日志缓存数、最近刷新时间、是否正在刷新、最近错误）。
+
+实测（服务器侧）：快照最差 34s → 缓存命中约 20ms、冷取 1–3s；3 个任务详情并发 0.91s（原串行约 2.5s）；活跃任务详情与日志点开即显示；磁盘快照按范围稳定保留 12 份。
+
+冒烟测试（无头 Edge，需 `websockets`）：
+
+```powershell
+D:\anaconda\envs\minimind\python.exe .\web\tools\smoke_web.py
+```
+
+已验证：页面加载节点/任务、任务详情、加载日志（约 5.2 万字符）、使用统计（7 天 866 任务 / 853.43 GPU 卡时 / 峰值 13），无控制台错误。
 
 ## 许可证
 
@@ -169,8 +216,9 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 ```text
 tyson-slurm-viewer/
   TysonSlurmViewer.exe      编译后的桌面程序
-  dist/                     前端页面、样式和脚本
+  dist/                     前端页面、样式和脚本（含 web-bridge.js）
   src-tauri/                Rust Tauri 后端、配置、图标
+  web/                      网页版 Rust 后端、构建/部署脚本、冒烟测试
   build.ps1                 一键编译脚本
   README.md                 使用说明
 ```
