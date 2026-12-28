@@ -7,6 +7,9 @@
 /TysonSlurmViewer.exe
 /TysonSlurmViewer-v*.zip
 
+# 本机 GitHub 连接转发脚本（网络 workaround，不入库）
+/_gh-connect-proxy.py
+
 # Editor / OS files
 .DS_Store
 Thumbs.db
