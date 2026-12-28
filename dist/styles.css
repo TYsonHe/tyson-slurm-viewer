@@ -343,6 +343,10 @@ button {
   grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
   gap: 10px;
   margin-bottom: 11px;
+  /* 勾选多台节点时网格自动铺开并限高滚动，任务列表始终保持可视空间 */
+  max-height: min(340px, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .node-card {
@@ -477,7 +481,7 @@ button {
 
 .table-wrap {
   position: relative;
-  min-height: 0;
+  min-height: 140px;
   flex: 1;
   margin: 0 -14px;
   overflow: auto;

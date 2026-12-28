@@ -317,10 +317,19 @@
 
   function renderNodeCards() {
     clear(els.nodeCards);
+    if (!state.settings) {
+      els.nodeCards.append(make("div", "node-card muted", "正在读取配置…"));
+      return;
+    }
     // 快照包含全部 GPU 节点；“节点展示”设置决定概览里看哪几台（各端独立）。
-    const selected = (state.settings && state.settings.nodes) || [];
-    const nodes = ((state.snapshot && state.snapshot.nodes) || []).filter(
-      (node) => !selected.length || selected.includes(node.name),
+    // 所选为空时回退默认两台，绝不把全部节点渲进概览。
+    const FALLBACK_NODES = ["gpu4038", "gpu4039"];
+    const selected =
+      Array.isArray(state.settings.nodes) && state.settings.nodes.length
+        ? state.settings.nodes
+        : FALLBACK_NODES;
+    const nodes = ((state.snapshot && state.snapshot.nodes) || []).filter((node) =>
+      selected.includes(node.name),
     );
     if (!nodes.length) {
       els.nodeCards.append(make("div", "node-card muted", "未获取到节点状态。"));
