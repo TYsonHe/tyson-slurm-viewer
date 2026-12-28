@@ -178,7 +178,7 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 
 本仓库提交完整源码、构建脚本和文档，编译产物不纳入 Git：
 
-- GitHub Releases 提供 `TysonSlurmViewer-v0.3.5-win10-win11.zip`，内含 exe 和本说明
+- GitHub Releases 提供 `TysonSlurmViewer-v0.3.6-win10-win11.zip`，内含 exe 和本说明
 - 本地运行 `build.ps1` 会在项目根目录生成 `TysonSlurmViewer.exe`
 - `dist/`、`src-tauri/`、`build.ps1`、`Cargo.lock` 构成完整可重建源码
 - 构建中间目录 `src-tauri/target` 不纳入 Git，重新编译时会自动生成
