@@ -436,6 +436,7 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
 
         "fetch_job_bundle" => {
             let job_id = arg_str("jobId");
+            let cache_only = arg_force("cacheOnly");
             if !arg_force("force") {
                 if let Some(entry) = state.cache.job(JobKind::Bundles, &job_id) {
                     if entry.saved_at + BUNDLE_REFRESH_SECS <= cache::now_secs() {
@@ -443,6 +444,10 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
                     }
                     return Ok(entry.value);
                 }
+            }
+            // 只查缓存：未命中就回 null，前端保留“加载日志”按钮，不偷偷发 SSH。
+            if cache_only {
+                return Ok(Value::Null);
             }
             let bundle = slurm::fetch_job_bundle(&current, &job_id)?;
             if let Ok(details) = serde_json::to_value(&bundle.details) {

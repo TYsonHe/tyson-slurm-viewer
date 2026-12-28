@@ -72,6 +72,7 @@
     loadingLogs: false,
     loadingCandidate: false,
     logsLoaded: false,
+    logsFull: false,
     logFollow: null,
     error: "",
     detailError: "",
@@ -570,6 +571,13 @@
     refreshButton.dataset.action = "refresh-logs";
     refreshButton.disabled = state.loadingDetail || state.loadingLogs;
     toolbar.append(refreshButton);
+    if (state.logsLoaded && !state.logsFull && path) {
+      const fullButton = make("button", "btn", "加载完整日志");
+      fullButton.dataset.action = "load-full-logs";
+      fullButton.disabled = state.loadingDetail || state.loadingLogs;
+      fullButton.title = `按需读取最后 ${((state.settings && state.settings.log_lines) || 600)} 行`;
+      toolbar.append(fullButton);
+    }
     if (!isError && path) {
       const followOn = Boolean(
         state.logFollow && state.logFollow.timer && state.logFollow.path === path,
@@ -624,6 +632,11 @@
     }
 
     const appendLog = (text) => {
+      if (state.logsLoaded && !state.logsFull) {
+        els.logSection.append(
+          make("div", "log-note", "预览：仅显示最后 20 行，点「加载完整日志」读取更多。"),
+        );
+      }
       const pre = make("pre", "log-content", String(text).trim() === "" ? "(日志为空)" : text);
       els.logSection.append(pre);
       requestAnimationFrame(() => {
@@ -821,6 +834,7 @@
       state.loadingLogs = false;
       state.loadingCandidate = false;
       state.logsLoaded = false;
+      state.logsFull = false;
       state.detailError = "";
       logSeq += 1;
       renderAll();
@@ -845,6 +859,7 @@
       state.resolvedStdoutPath = "";
       state.resolvedStderrPath = "";
       state.logsLoaded = false;
+      state.logsFull = false;
       state.logTab = "output";
     }
     renderAll();
@@ -860,19 +875,27 @@
       if (seq === detailSeq) {
         state.loadingDetail = false;
         renderAll();
+        // 预览日志只查缓存：活跃任务已被后台预取，选中即显示最后 20 行。
+        if (!state.logsLoaded) loadJobLogs(jobId, { cacheOnly: true });
       }
     }
   }
 
-  async function loadJobLogs(jobId, { force = false } = {}) {
+  async function loadJobLogs(jobId, { force = false, cacheOnly = false } = {}) {
     if (!invoke || !jobId) return;
     const seq = ++logSeq;
-    state.loadingLogs = true;
-    state.logErrors = [];
-    renderDetail();
+    if (!cacheOnly) {
+      state.loadingLogs = true;
+      state.logErrors = [];
+      renderDetail();
+    }
     try {
-      const bundle = await invoke("fetch_job_bundle", { jobId, force });
+      const bundle = await invoke("fetch_job_bundle", { jobId, force, cacheOnly });
       if (seq !== logSeq || jobId !== state.selectedId) return;
+      if (!bundle) {
+        // 缓存未命中（只查缓存模式）：保持“加载日志”按钮，不发 SSH。
+        return;
+      }
       if (bundle.details) state.details = bundle.details;
       state.stdoutLog = bundle.stdout_log === undefined ? null : bundle.stdout_log;
       state.stderrLog = bundle.stderr_log === undefined ? null : bundle.stderr_log;
@@ -881,10 +904,47 @@
       state.resolvedStdoutPath = bundle.resolved_stdout_path || "";
       state.resolvedStderrPath = bundle.resolved_stderr_path || "";
       state.logsLoaded = true;
+      state.logsFull = false;
+    } catch (error) {
+      if (seq !== logSeq) return;
+      if (cacheOnly) return;
+      state.logErrors = [errText(error)];
+      state.logsLoaded = true;
+    } finally {
+      if (seq === logSeq && !cacheOnly) {
+        state.loadingLogs = false;
+        renderAll();
+      } else if (seq === logSeq && state.logsLoaded) {
+        renderAll();
+      }
+    }
+  }
+
+  async function loadFullLogs() {
+    if (!invoke || !state.selectedId || state.loadingLogs) return;
+    const jobId = state.selectedId;
+    const seq = ++logSeq;
+    state.loadingLogs = true;
+    renderDetail();
+    const lines = (state.settings && state.settings.log_lines) || 600;
+    const stdoutPath = state.resolvedStdoutPath || (state.details && state.details.stdout_path) || "";
+    const stderrPath = state.resolvedStderrPath || (state.details && state.details.stderr_path) || "";
+    try {
+      if (stdoutPath) {
+        const log = await invoke("fetch_log_tail", { path: stdoutPath, lines });
+        if (seq !== logSeq || jobId !== state.selectedId) return;
+        state.stdoutLog = log;
+      }
+      if (stderrPath && stderrPath !== stdoutPath) {
+        const log = await invoke("fetch_log_tail", { path: stderrPath, lines });
+        if (seq !== logSeq || jobId !== state.selectedId) return;
+        state.stderrLog = log;
+      }
+      if (seq !== logSeq || jobId !== state.selectedId) return;
+      state.logsFull = true;
     } catch (error) {
       if (seq !== logSeq) return;
       state.logErrors = [errText(error)];
-      state.logsLoaded = true;
     } finally {
       if (seq === logSeq) {
         state.loadingLogs = false;
@@ -895,8 +955,10 @@
 
   async function refreshLogs() {
     if (!state.selectedId) return;
-    // 首次加载可命中后台预取缓存；再次点击“加载日志”强制拉取最新日志。
+    const wasFull = state.logsFull;
+    // 首次加载可命中预取缓存（尾 20 行预览）；“刷新日志”强制拉新。
     await loadJobLogs(state.selectedId, { force: Boolean(state.logsLoaded) });
+    if (wasFull) await loadFullLogs();
   }
 
   function stopLogFollow() {
@@ -964,6 +1026,7 @@
       if (seq !== candidateSeq || jobId !== state.selectedId) return;
       state.resolvedStdoutPath = path;
       state.stdoutLog = log;
+      state.logsFull = true;
       state.logTab = "output";
       state.logErrors = [];
     } catch (error) {
@@ -1933,6 +1996,11 @@
       const actionButton = event.target.closest("[data-action='refresh-logs']");
       if (actionButton) {
         await refreshLogs();
+        return;
+      }
+      const fullButton = event.target.closest("[data-action='load-full-logs']");
+      if (fullButton) {
+        await loadFullLogs();
         return;
       }
       const followButton = event.target.closest("[data-action='follow-logs']");

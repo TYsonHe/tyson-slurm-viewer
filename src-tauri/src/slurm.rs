@@ -117,9 +117,13 @@ pub struct JobDetails {
     pub from_sacct: bool,
 }
 
+/// 日志预览行数：bundle 里只带每份日志的最后 20 行，完整日志按需再拉。
+pub const LOG_PREVIEW_LINES: usize = 20;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobBundle {
     pub details: JobDetails,
+    /// 最后 20 行预览；完整日志用 fetch_log_tail 按需读取。
     pub stdout_log: Option<String>,
     pub stderr_log: Option<String>,
     pub log_errors: Vec<String>,
@@ -834,7 +838,7 @@ pub fn fetch_log_tail(settings: &Settings, path: &str, lines: usize) -> Result<S
     if path.trim().is_empty() {
         return Err("日志路径为空。".to_string());
     }
-    let lines = lines.clamp(50, 5000);
+    let lines = lines.clamp(1, 5000);
     let remote = format!("tail -n {} -- {}", lines, shell_quote(path));
     run_ssh(settings, &remote)
 }
@@ -936,6 +940,7 @@ pub fn fetch_job_details(settings: &Settings, job_id: &str) -> Result<JobDetails
     parse_job_details(&text, job_id)
 }
 
+/// 取任务详情 + 日志尾部预览（每份日志最后 20 行）+ 候选文件，供缓存预取与快速展示。
 pub fn fetch_job_bundle(settings: &Settings, job_id: &str) -> Result<JobBundle, String> {
     let details = fetch_job_details(settings, job_id)?;
     let mut bundle = JobBundle {
@@ -945,7 +950,7 @@ pub fn fetch_job_bundle(settings: &Settings, job_id: &str) -> Result<JobBundle, 
 
     if !details.stdout_path.is_empty() {
         bundle.resolved_stdout_path = details.stdout_path.clone();
-        match fetch_log_tail(settings, &details.stdout_path, settings.log_lines) {
+        match fetch_log_tail(settings, &details.stdout_path, LOG_PREVIEW_LINES) {
             Ok(log) => bundle.stdout_log = Some(log),
             Err(error) => bundle
                 .log_errors
@@ -954,7 +959,7 @@ pub fn fetch_job_bundle(settings: &Settings, job_id: &str) -> Result<JobBundle, 
     }
     if !details.stderr_path.is_empty() && details.stderr_path != details.stdout_path {
         bundle.resolved_stderr_path = details.stderr_path.clone();
-        match fetch_log_tail(settings, &details.stderr_path, settings.log_lines) {
+        match fetch_log_tail(settings, &details.stderr_path, LOG_PREVIEW_LINES) {
             Ok(log) => bundle.stderr_log = Some(log),
             Err(error) => bundle
                 .log_errors
@@ -968,7 +973,7 @@ pub fn fetch_job_bundle(settings: &Settings, job_id: &str) -> Result<JobBundle, 
                 bundle.candidates = candidates;
                 if let Some(first) = bundle.candidates.first().cloned() {
                     bundle.resolved_stdout_path = first.clone();
-                    match fetch_log_tail(settings, &first, settings.log_lines) {
+                    match fetch_log_tail(settings, &first, LOG_PREVIEW_LINES) {
                         Ok(log) => bundle.stdout_log = Some(log),
                         Err(error) => bundle
                             .log_errors

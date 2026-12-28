@@ -10,6 +10,7 @@ use cache::{Cache, CacheConfig, JobKind};
 use config::Settings;
 use monitor::{MonitorService, MonitorStatus};
 use slurm::{ClusterNode, HistoryRange, JobBundle, JobDetails, LogFollow, Snapshot};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
@@ -49,13 +50,78 @@ fn spawn_snapshot_refresh(
     }
     std::thread::spawn(move || {
         match slurm::fetch_snapshot(&settings, range) {
-            Ok(snapshot) => match serde_json::to_value(&snapshot) {
-                Ok(value) => cache.store_snapshot(key, value),
-                Err(error) => cache.record_error(&format!("序列化 {key} 快照失败：{error}")),
-            },
+            Ok(snapshot) => {
+                spawn_bundle_prefetch(cache.clone(), settings.clone(), active_job_ids(&snapshot));
+                match serde_json::to_value(&snapshot) {
+                    Ok(value) => cache.store_snapshot(key, value),
+                    Err(error) => cache.record_error(&format!("序列化 {key} 快照失败：{error}")),
+                }
+            }
             Err(error) => cache.record_error(&format!("刷新 {key} 快照失败：{error}")),
         }
         cache.refreshing_snapshots.store(false, Ordering::SeqCst);
+    });
+}
+
+/// 快照里的活跃（非终态）任务号。
+fn active_job_ids(snapshot: &Snapshot) -> Vec<String> {
+    snapshot
+        .jobs
+        .iter()
+        .filter(|job| !slurm::is_terminal_state(&job.state))
+        .map(|job| job.id.clone())
+        .collect()
+}
+
+/// 后台预取活跃任务的详情与日志预览（缓存新鲜的跳过），少量并行 worker。
+fn spawn_bundle_prefetch(cache: Arc<Cache>, settings: Settings, job_ids: Vec<String>) {
+    if job_ids.is_empty() {
+        return;
+    }
+    if cache.prefetch_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let queue: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(job_ids.into_iter().collect()));
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let queue = Arc::clone(&queue);
+            let cache = Arc::clone(&cache);
+            let settings = settings.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let job_id = queue
+                    .lock()
+                    .map(|mut items| items.pop_front())
+                    .unwrap_or(None);
+                let Some(job_id) = job_id else { break };
+                if !slurm::validate_job_id(&job_id) {
+                    continue;
+                }
+                if let Some(entry) = cache.job(JobKind::Bundles, &job_id) {
+                    if entry.saved_at + CACHE_TTL_SECS > cache::now_secs() {
+                        continue;
+                    }
+                }
+                match slurm::fetch_job_bundle(&settings, &job_id) {
+                    Ok(bundle) => {
+                        if let Ok(details) = serde_json::to_value(&bundle.details) {
+                            cache.store_job(JobKind::Details, &job_id, details);
+                        }
+                        if let Ok(value) = serde_json::to_value(&bundle) {
+                            cache.store_job(JobKind::Bundles, &job_id, value);
+                        }
+                    }
+                    Err(error) => {
+                        cache.record_error(&format!("预取任务 {job_id} 日志失败：{error}"))
+                    }
+                }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+        cache.prefetch_running.store(false, Ordering::SeqCst);
     });
 }
 
@@ -168,12 +234,14 @@ async fn fetch_snapshot(
                 .map_err(|error| format!("缓存快照解析失败：{error}"));
         }
     }
+    let settings_for_prefetch = settings.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || slurm::fetch_snapshot(&settings, range))
         .await
         .map_err(|error| format!("后台查询线程失败：{error}"))??;
     if let Ok(value) = serde_json::to_value(&snapshot) {
         cache.store_snapshot(key, value);
     }
+    spawn_bundle_prefetch(cache.clone(), settings_for_prefetch, active_job_ids(&snapshot));
     Ok(Some(snapshot))
 }
 
@@ -215,7 +283,8 @@ async fn fetch_job_bundle(
     state: State<'_, AppState>,
     job_id: String,
     force: Option<bool>,
-) -> Result<JobBundle, String> {
+    cache_only: Option<bool>,
+) -> Result<Option<JobBundle>, String> {
     let settings = state
         .settings
         .lock()
@@ -228,8 +297,13 @@ async fn fetch_job_bundle(
                 spawn_job_refresh(cache.clone(), settings.clone(), job_id.clone(), JobKind::Bundles);
             }
             return serde_json::from_value(entry.value)
+                .map(Some)
                 .map_err(|error| format!("缓存日志解析失败：{error}"));
         }
+    }
+    // 只查缓存：未命中回 None，前端保留“加载日志”按钮，不偷偷发 SSH。
+    if cache_only.unwrap_or(false) {
+        return Ok(None);
     }
     let job_id_for_task = job_id.clone();
     let bundle = tauri::async_runtime::spawn_blocking(move || {
@@ -243,7 +317,7 @@ async fn fetch_job_bundle(
     if let Ok(value) = serde_json::to_value(&bundle) {
         cache.store_job(JobKind::Bundles, &job_id, value);
     }
-    Ok(bundle)
+    Ok(Some(bundle))
 }
 
 #[tauri::command]

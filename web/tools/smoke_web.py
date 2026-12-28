@@ -121,10 +121,11 @@ try:
         print("log-section text:", str(evaluate("document.getElementById('log-section').innerText.replace(/\\s+/g,' ').slice(0,200)"))[:200])
         screenshot(OUT.replace(".png", "_detail.png"))
 
-        # 点击“加载日志”，等待日志内容出现
-        evaluate("(() => { const b = [...document.querySelectorAll('#log-section button')].find(x => x.innerText.includes('加载日志')); if (b) b.click(); return !!b; })()")
+        # 点击“加载完整日志”（预览已自动显示时）或“加载日志”，等待日志内容出现
+        evaluate("(() => { const b = [...document.querySelectorAll('#log-section button')].find(x => x.innerText.includes('完整日志') || x.innerText.includes('加载日志')); if (b) b.click(); return !!b; })()")
         deadline = time.time() + 50
         logs_loaded = False
+        clicked_full = False
         while time.time() < deadline:
             try:
                 msg = json.loads(ws.recv(timeout=0.4))
@@ -134,6 +135,10 @@ try:
                 d = msg.get("params", {}).get("exceptionDetails", {})
                 console_errors.append("EXC: " + str(d.get("exception", {}).get("description", d.get("text")))[:300])
             log_text = evaluate("document.getElementById('log-section').innerText || ''")
+            # 预览（尾 20 行）出现后，再懒加载完整日志
+            if not clicked_full and isinstance(log_text, str) and len(log_text) > 100:
+                evaluate("(() => { const b = [...document.querySelectorAll('#log-section button')].find(x => x.innerText.includes('完整日志')); if (b && !b.disabled) { b.click(); return true; } return false; })()")
+                clicked_full = True
             if isinstance(log_text, str) and len(log_text) > 800:
                 logs_loaded = True
                 break
