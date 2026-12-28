@@ -649,15 +649,11 @@ fn count_snapshot_files(dir: &Path, key: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// 只收集缓存自己管理的文件：四个子目录里的 .json 和根下的 available_nodes.json。
+/// 体积统计与清理都限于此，绝不动缓存目录里的其它内容。
 fn collect_files(dir: &Path, out: &mut Vec<(u64, u64, PathBuf)>) {
-    let Ok(items) = fs::read_dir(dir) else {
-        return;
-    };
-    for item in items.flatten() {
-        let path = item.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else if let Ok(meta) = item.metadata() {
+    let mut push = |path: PathBuf| {
+        if let Ok(meta) = fs::metadata(&path) {
             let mtime = meta
                 .modified()
                 .ok()
@@ -665,6 +661,18 @@ fn collect_files(dir: &Path, out: &mut Vec<(u64, u64, PathBuf)>) {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             out.push((mtime, meta.len(), path));
+        }
+    };
+    push(dir.join("available_nodes.json"));
+    for sub in ["snapshots", "details", "bundles", "usage"] {
+        let Ok(items) = fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let path = item.path();
+            if path.is_file() && path.extension().map(|ext| ext == "json").unwrap_or(false) {
+                push(path);
+            }
         }
     }
 }
@@ -800,5 +808,23 @@ mod tests {
         // 搬空后的旧目录不再残留文件
         assert_eq!(migrate_cache_dir(&old, &new), 0);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enforce_size_never_touches_non_cache_files() {
+        let (cache, dir) = temp_cache("enforce", 10, 1024);
+        fs::create_dir_all(dir.join("snapshots")).unwrap();
+        // 缓存文件（超出 1KB 上限）与一个非缓存文件混在同一目录树
+        fs::write(dir.join("snapshots").join("active-1-0.json"), vec![b'x'; 4096]).unwrap();
+        fs::write(dir.join("important.txt"), "do not delete").unwrap();
+        fs::create_dir_all(dir.join("subdir")).unwrap();
+        fs::write(dir.join("subdir").join("notes.md"), "do not delete either").unwrap();
+
+        cache.enforce_size();
+
+        assert!(!dir.join("snapshots").join("active-1-0.json").exists(), "超限的缓存文件应被删除");
+        assert!(dir.join("important.txt").is_file(), "非缓存文件不能被清理逻辑删除");
+        assert!(dir.join("subdir").join("notes.md").is_file(), "缓存目录里的其它内容不能被删除");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
