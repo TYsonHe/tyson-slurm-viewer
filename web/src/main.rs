@@ -73,6 +73,37 @@ fn resolve_cache_config(settings: &Settings, config_path: &Path) -> cache::Cache
 /// 返回缓存后触发异步刷新的阈值（秒）：日志 bundle 要求更灵一些。
 const BUNDLE_REFRESH_SECS: u64 = 30;
 
+/// 网页版多用户共用一份服务器配置：快照固定查询全部 GPU 节点（缓存优先），
+/// 页面“节点概览”展示哪些由各浏览器的本地偏好过滤，互不覆盖。
+fn snapshot_settings(state: &AppState, settings: Settings) -> Settings {
+    let cached: Vec<String> = state
+        .cache
+        .nodes()
+        .and_then(|entry| {
+            entry.value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(Value::as_str))
+                    .map(ToString::to_string)
+                    .filter(|name| slurm::validate_node_name(name))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let names = if cached.is_empty() {
+        slurm::fetch_available_nodes(&settings)
+            .map(|list| list.into_iter().map(|node| node.name).collect())
+            .unwrap_or_default()
+    } else {
+        cached
+    };
+    if names.is_empty() {
+        settings
+    } else {
+        Settings { nodes: names, ..settings }
+    }
+}
+
 /// 刷新可用节点列表（single-flight：后台与请求触发的刷新不重叠）。
 fn refresh_nodes(state: &AppState, settings: &Settings) {
     if state.cache.refreshing_nodes.swap(true, Ordering::SeqCst) {
@@ -99,7 +130,7 @@ fn refresh_snapshots(state: &AppState, settings: &Settings) -> Vec<String> {
         ("24h", slurm::HistoryRange::Hours24),
         ("7d", slurm::HistoryRange::Days7),
     ] {
-        match slurm::fetch_snapshot(settings, range) {
+        match slurm::fetch_snapshot(&snapshot_settings(state, settings.clone()), range) {
             Ok(snapshot) => {
                 if key == "active" {
                     active_jobs = snapshot.jobs.iter().map(|job| job.id.clone()).collect();
@@ -412,7 +443,7 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
                     return Ok(with_snapshot_hash(entry.value));
                 }
             }
-            let snapshot = slurm::fetch_snapshot(&current, range)?;
+            let snapshot = slurm::fetch_snapshot(&snapshot_settings(state, current), range)?;
             let value = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
             state.cache.store_snapshot(key, value.clone());
             Ok(with_snapshot_hash(value))

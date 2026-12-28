@@ -12,7 +12,45 @@
 
   const REQUEST_TIMEOUT_MS = 30000;
 
-  async function invoke(cmd, args = {}) {
+  // —— 设置分层：UI 偏好按浏览器保存（localStorage），SSH / 缓存 / 监控保持服务器全局 ——
+  // 这样每个人在自己的机器上选自己的节点、刷新间隔，互不覆盖。
+  const LOCAL_SETTINGS_KEY = "tyson-web-settings-v1";
+  const LOCAL_SETTING_KEYS = [
+    "nodes",
+    "log_lines",
+    "auto_refresh_enabled",
+    "auto_refresh_seconds",
+    "job_prefix",
+  ];
+  const DEFAULT_LOCAL_SETTINGS = {
+    nodes: ["gpu4038", "gpu4039"],
+    log_lines: 600,
+    auto_refresh_enabled: false,
+    auto_refresh_seconds: 30,
+    job_prefix: "",
+  };
+
+  function loadLocalSettings() {
+    try {
+      return JSON.parse(localStorage.getItem(LOCAL_SETTINGS_KEY) || "{}") || {};
+    } catch (_error) {
+      return {};
+    }
+  }
+
+  function saveLocalSettings(settings) {
+    const local = {};
+    for (const key of LOCAL_SETTING_KEYS) {
+      if (settings[key] !== undefined) local[key] = settings[key];
+    }
+    try {
+      localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(local));
+    } catch (_error) {
+      /* 隐私模式等场景下 localStorage 不可用时静默降级为仅本次会话生效 */
+    }
+  }
+
+  async function serverInvoke(cmd, args = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -42,6 +80,28 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function invoke(cmd, args = {}) {
+    if (cmd === "get_settings") {
+      const base = await serverInvoke("get_settings");
+      const local = loadLocalSettings();
+      // 服务器值作底，统一默认次之（新机器默认看 gpu4038+gpu4039），本机偏好最优先。
+      return { ...base, ...DEFAULT_LOCAL_SETTINGS, ...local };
+    }
+    if (cmd === "save_settings") {
+      const incoming = (args && args.settings) || {};
+      saveLocalSettings(incoming);
+      // 服务器只接收全局字段；UI 偏好不下发，避免一个人的设置覆盖其他人。
+      const base = await serverInvoke("get_settings");
+      const serverSettings = { ...base };
+      for (const key of ["host", "user", "port", "identity", "cache_dir", "cache_keep", "cache_max_mb", "monitor"]) {
+        if (incoming[key] !== undefined) serverSettings[key] = incoming[key];
+      }
+      await serverInvoke("save_settings", { settings: serverSettings });
+      return { ...serverSettings, ...DEFAULT_LOCAL_SETTINGS, ...loadLocalSettings() };
+    }
+    return serverInvoke(cmd, args);
   }
 
   window.__TAURI__ = { core: { invoke } };

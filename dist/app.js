@@ -317,7 +317,11 @@
 
   function renderNodeCards() {
     clear(els.nodeCards);
-    const nodes = (state.snapshot && state.snapshot.nodes) || [];
+    // 快照包含全部 GPU 节点；“节点展示”设置决定概览里看哪几台（各端独立）。
+    const selected = (state.settings && state.settings.nodes) || [];
+    const nodes = ((state.snapshot && state.snapshot.nodes) || []).filter(
+      (node) => !selected.length || selected.includes(node.name),
+    );
     if (!nodes.length) {
       els.nodeCards.append(make("div", "node-card muted", "未获取到节点状态。"));
       return;
@@ -370,6 +374,11 @@
     els.jobCounts.textContent = `运行 ${running} · 排队 ${pending} · 已结束 ${ended}`;
     els.nodeHint.classList.toggle("hidden", state.nodeFilter === ALL_NODES);
 
+    // 滚动位置必须在清空表格前读取：布局属性读取会强制同步布局，
+    // 清空后表格塌缩、scrollTop 被浏览器夹为 0，窗口化渲染会永远停在第一屏。
+    const scrollTop = els.tableWrap.scrollTop || 0;
+    const viewport = els.tableWrap.clientHeight || 600;
+
     clear(els.jobsBody);
     if (rows.length <= VIRTUAL_ROW_THRESHOLD) {
       for (const job of rows) els.jobsBody.append(buildJobRow(job));
@@ -378,14 +387,14 @@
     }
     // 大列表：只渲染可视窗口附近的行，上下用占位行撑住滚动高度。
     const rowHeight = jobsRowHeight || 44;
-    const viewport = els.tableWrap.clientHeight || 600;
-    const scrollTop = els.tableWrap.scrollTop || 0;
     const visible = Math.ceil(viewport / rowHeight) + 10;
     const start = Math.max(0, Math.floor(scrollTop / rowHeight) - 5);
     const end = Math.min(rows.length, start + visible);
     if (start > 0) els.jobsBody.append(makeJobSpacer(start * rowHeight));
     for (const job of rows.slice(start, end)) els.jobsBody.append(buildJobRow(job));
     if (end < rows.length) els.jobsBody.append(makeJobSpacer((rows.length - end) * rowHeight));
+    // 重建过程会被浏览器夹紧滚动位置，显式恢复保持视口不跳。
+    if (els.tableWrap.scrollTop !== scrollTop) els.tableWrap.scrollTop = scrollTop;
     const firstRow = els.jobsBody.querySelector("tr:not(.virtual-spacer)");
     if (firstRow && firstRow.offsetHeight) jobsRowHeight = firstRow.offsetHeight;
     els.emptyState.classList.toggle("hidden", rows.length > 0);

@@ -198,6 +198,7 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 - 容器挂载：`./data:/opt/tyson-slurm-viewer/data`（设置可写，页面保存会写 `data/settings.json`）、`/root/.ssh/id_ed25519_tongji:/root/.ssh/id_ed25519_tongji:ro`。
 - 服务器到超算使用专用 SSH 密钥 `/root/.ssh/id_ed25519_tongji`（公钥已加入超算 `tjfbb` 的 `authorized_keys`）；`TYSON_SLURM_VIEWER_INSECURE_HOSTKEY=1` 仅用于网页版跳过轮询登录节点的主机指纹校验。
 - 网页版差异：SSH 主机/用户/端口/私钥路径由服务器固定（设置页只读）；Windows 桌面通知与定时提醒在网页版中隐藏（`get_monitor_status` 返回未启用）；自动刷新默认开启 30 秒。
+- **网页版设置按浏览器保存**：节点展示、日志行数、自动刷新、任务名搜索等界面偏好存在各浏览器的 localStorage，每人每台机器独立，互不覆盖（新浏览器默认查看 `gpu4038` + `gpu4039`）；SSH 连接、缓存、监控仍是服务器全局配置。服务器快照查询全部 GPU 节点，页面只按本地偏好展示所选节点。
 - 只读查询命令与桌面版一致（`squeue`、`sacct`、`scontrol`、`sinfo`、`tail`、`find`），不会提交、取消或修改任何 Slurm 作业。
 
 重新构建（Windows 上交叉编译 Linux musl 静态二进制，需 `rustup target add x86_64-unknown-linux-musl`）：
