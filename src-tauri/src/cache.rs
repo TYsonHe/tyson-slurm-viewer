@@ -102,6 +102,50 @@ impl CacheConfig {
     }
 }
 
+/// 搬一个缓存文件；同名目标先覆盖（跨分区时退化为复制后删除）。
+fn move_cache_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)
+        }
+    }
+}
+
+/// 换缓存目录时把旧目录的缓存文件搬到新目录（尽力而为），返回成功搬迁的文件数。
+pub fn migrate_cache_dir(from: &Path, to: &Path) -> usize {
+    if from == to || !from.is_dir() {
+        return 0;
+    }
+    let _ = fs::create_dir_all(to);
+    let mut moved = 0;
+    for sub in ["snapshots", "details", "bundles", "usage"] {
+        if let Ok(items) = fs::read_dir(from.join(sub)) {
+            for item in items.flatten() {
+                if item.path().is_file()
+                    && move_cache_file(&item.path(), &to.join(sub).join(item.file_name())).is_ok()
+                {
+                    moved += 1;
+                }
+            }
+        }
+    }
+    if move_cache_file(&from.join("available_nodes.json"), &to.join("available_nodes.json")).is_ok()
+    {
+        moved += 1;
+    }
+    // 搬空后清掉旧目录里的空壳子目录（remove_dir 只删空目录，不动其它内容）。
+    for sub in ["snapshots", "details", "bundles", "usage"] {
+        let _ = fs::remove_dir(from.join(sub));
+    }
+    let _ = fs::remove_dir(from);
+    moved
+}
+
 pub struct Cache {
     config: Mutex<CacheConfig>,
     snapshots: Mutex<BTreeMap<String, VecDeque<CacheEntry>>>,
@@ -139,19 +183,23 @@ impl Cache {
         lock(&self.config).clone()
     }
 
-    /// 应用新配置；目录变化时换到新目录，份数/上限变化时立即裁剪。
+    /// 应用新配置；目录变化时把旧缓存搬到新目录再加载，份数/上限变化时立即裁剪。
     pub fn reconfigure(&self, config: CacheConfig) {
         let next = config.normalized();
+        let old_dir;
         let changed_dir = {
             let mut guard = lock(&self.config);
             let changed = guard.dir != next.dir;
+            old_dir = guard.dir.clone();
             *guard = next;
             changed
         };
         if changed_dir {
+            migrate_cache_dir(&old_dir, &self.config().dir);
             lock(&self.snapshots).clear();
             lock(&self.details).clear();
             lock(&self.bundles).clear();
+            lock(&self.usage).clear();
             *lock(&self.nodes) = None;
             self.load_from_disk();
         } else {
@@ -729,5 +777,28 @@ mod tests {
         assert!(cache.usage(&key_a).is_some());
         assert!(cache.usage(&key_c).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_cache_dir_moves_files() {
+        let base = std::env::temp_dir().join(format!("tyson-cache-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old = base.join("old");
+        let new = base.join("new");
+        fs::create_dir_all(old.join("snapshots")).unwrap();
+        fs::create_dir_all(old.join("bundles")).unwrap();
+        fs::write(old.join("snapshots").join("active-1-0.json"), "{}").unwrap();
+        fs::write(old.join("bundles").join("5218745_2.json"), "{}").unwrap();
+        fs::write(old.join("available_nodes.json"), "[]").unwrap();
+
+        let moved = migrate_cache_dir(&old, &new);
+        assert_eq!(moved, 3);
+        assert!(new.join("snapshots").join("active-1-0.json").is_file());
+        assert!(new.join("bundles").join("5218745_2.json").is_file());
+        assert!(new.join("available_nodes.json").is_file());
+        assert!(!old.join("available_nodes.json").exists());
+        // 搬空后的旧目录不再残留文件
+        assert_eq!(migrate_cache_dir(&old, &new), 0);
+        let _ = fs::remove_dir_all(&base);
     }
 }

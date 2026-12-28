@@ -149,6 +149,7 @@
       settingAutoRefresh: $id("setting-auto-refresh"),
       settingAutoRefreshSeconds: $id("setting-auto-refresh-seconds"),
       settingCacheDir: $id("setting-cache-dir"),
+      settingCacheDirPick: $id("setting-cache-dir-pick"),
       settingCacheKeep: $id("setting-cache-keep"),
       settingCacheMaxMb: $id("setting-cache-max-mb"),
       schedulerStatusCard: $id("scheduler-status-card"),
@@ -1155,6 +1156,10 @@
     els.settingCacheDir.value = settings.cache_dir || "";
     els.settingCacheKeep.value = settings.cache_keep || 10;
     els.settingCacheMaxMb.value = settings.cache_max_mb || 50;
+    // 文件夹选择只在桌面版可用；网页版缓存在服务器上，直接填路径。
+    if (window.__TYSON_WEB__ && els.settingCacheDirPick) {
+      els.settingCacheDirPick.classList.add("hidden");
+    }
     settingsSelectedNodes = new Set(settings.nodes || []);
     settingsNodeQuery = "";
     if (els.settingNodeSearch) els.settingNodeSearch.value = "";
@@ -1919,6 +1924,17 @@
     $id("settings-close").addEventListener("click", closeSettings);
     $id("settings-cancel").addEventListener("click", closeSettings);
     $id("settings-save").addEventListener("click", saveSettingsFromForm);
+    if (els.settingCacheDirPick) {
+      els.settingCacheDirPick.addEventListener("click", async () => {
+        if (!invoke || window.__TYSON_WEB__) return;
+        try {
+          const folder = await invoke("pick_cache_folder");
+          if (folder) els.settingCacheDir.value = folder;
+        } catch (error) {
+          showSettingsError(errText(error));
+        }
+      });
+    }
     els.settingsModal
       .querySelector("[data-close-modal]")
       .addEventListener("click", closeSettings);

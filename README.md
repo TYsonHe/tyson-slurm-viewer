@@ -218,7 +218,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\web\deploy-web.ps1
 3. **详情 / 日志预取 + 缓存**：后台预取活跃任务的详情与日志预览（每份日志最后 20 行），点开活跃任务基本即时；点“加载完整日志”按需读取更多，“刷新日志”强制拉取最新预览。single-flight 去重，避免后台与请求重复拉取。
 4. **并发 SSH + 超时取消**：去掉全局 SSH 串行锁，不同请求并发执行、互不阻塞；单次 SSH 尝试 8 秒超时（`TYSON_SLURM_VIEWER_SSH_TIMEOUT_SECS` 可调）自动终止并切换登录节点；网页前端请求 30 秒未返回自动取消（`web-bridge.js` 的 AbortController）。
 
-缓存设置在“设置 → 缓存”页签（桌面版与网页版通用）：**缓存保存位置**（留空 = 默认位置，桌面为 `APPDATA\TysonSlurmViewer\cache`，网页为数据目录 `cache/`）、**保留份数**（每类最多 10 份，快照按 active / 24h / 7d 各算）、**空间上限**（默认 50 MB，超出自动删最旧）。网页版可用 `TYSON_SLURM_VIEWER_CACHE_INTERVAL`（默认 120 秒）、`TYSON_SLURM_VIEWER_CACHE_DIR` 调整。缓存状态接口：`GET /api/cache/status`（份数、目录、占用空间、最近刷新时间、是否正在刷新、最近错误）。
+缓存设置在“设置 → 缓存”页签（桌面版与网页版通用）：**缓存保存位置**（留空 = 默认位置，桌面为 `APPDATA\TysonSlurmViewer\cache`，网页为数据目录 `cache/`；桌面版可点“选择文件夹”浏览选取，修改保存后旧缓存自动搬到新位置）、**保留份数**（每类最多 10 份，快照按 active / 24h / 7d 各算）、**空间上限**（默认 50 MB，超出自动删最旧）。网页版可用 `TYSON_SLURM_VIEWER_CACHE_INTERVAL`（默认 120 秒）、`TYSON_SLURM_VIEWER_CACHE_DIR` 调整。缓存状态接口：`GET /api/cache/status`（份数、目录、占用空间、最近刷新时间、是否正在刷新、最近错误）。
 
 实测（服务器侧）：快照最差 34s → 缓存命中约 20ms、冷取 1–3s；3 个任务详情并发 0.91s（原串行约 2.5s）；活跃任务详情与日志点开即显示；磁盘快照按范围稳定保留 12 份。
 

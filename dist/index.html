@@ -227,7 +227,10 @@
               <p class="panel-desc">任务列表、详情和日志的本地缓存：先回缓存、后台自动拉新，重复查看几乎不用等待。</p>
               <div class="form-grid">
                 <label for="setting-cache-dir">缓存保存位置</label>
-                <input id="setting-cache-dir" type="text" placeholder="留空 = 默认位置" autocomplete="off" />
+                <div class="interval-row">
+                  <input id="setting-cache-dir" type="text" placeholder="留空 = 默认位置" autocomplete="off" />
+                  <button type="button" class="btn" id="setting-cache-dir-pick">选择文件夹</button>
+                </div>
                 <label for="setting-cache-keep">保留份数（每范围）</label>
                 <input id="setting-cache-keep" type="number" min="1" max="10" step="1" />
                 <label for="setting-cache-max-mb">空间上限</label>
@@ -236,7 +239,7 @@
                   <span>MB（超出后自动删最旧）</span>
                 </div>
               </div>
-              <p class="hint">每类最多 10 份（快照按 active / 24h / 7d 各算），默认上限 50 MB。修改后点击页面底部“保存并应用”。</p>
+              <p class="hint">留空 = 默认位置：桌面版为 <code>%APPDATA%\TysonSlurmViewer\cache</code>，网页版为服务器数据目录 <code>data/cache/</code>。修改保存后旧缓存会自动搬到新位置。每类最多 10 份（快照按 active / 24h / 7d 各算），默认上限 50 MB。</p>
             </section>
 
             <section class="settings-panel" data-settings-panel="nodes">

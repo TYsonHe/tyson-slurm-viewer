@@ -354,6 +354,15 @@ async fn fetch_log_follow(
 }
 
 #[tauri::command]
+async fn pick_cache_folder() -> Result<Option<String>, String> {
+    let folder = rfd::AsyncFileDialog::new()
+        .set_title("选择缓存保存位置")
+        .pick_folder()
+        .await;
+    Ok(folder.map(|handle| handle.path().to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
 fn get_monitor_status(state: State<AppState>) -> Result<MonitorStatus, String> {
     Ok(state.monitor.status())
 }
@@ -537,6 +546,7 @@ fn main() {
             fetch_log_follow,
             fetch_available_nodes,
             fetch_usage_stats,
+            pick_cache_folder,
             get_monitor_status,
             save_monitor_config,
             set_monitor_enabled,
