@@ -1,6 +1,6 @@
 use crate::config::Settings;
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -42,13 +42,13 @@ impl HistoryRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobSource {
     Queue,
     History,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub name: String,
     pub state: String,
@@ -61,7 +61,7 @@ pub struct NodeInfo {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobRow {
     pub id: String,
     pub name: String,
@@ -89,14 +89,14 @@ impl JobRow {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub nodes: Vec<NodeInfo>,
     pub jobs: Vec<JobRow>,
     pub fetched_at: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterNode {
     pub name: String,
     pub partition: String,
@@ -104,7 +104,7 @@ pub struct ClusterNode {
     pub gres: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobDetails {
     pub job_id: String,
     pub raw: String,
@@ -117,7 +117,7 @@ pub struct JobDetails {
     pub from_sacct: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobBundle {
     pub details: JobDetails,
     pub stdout_log: Option<String>,
@@ -839,6 +839,59 @@ pub fn fetch_log_tail(settings: &Settings, path: &str, lines: usize) -> Result<S
     run_ssh(settings, &remote)
 }
 
+/// 日志跟随（增量拉取）结果：自 since_line 之后新增的内容与当前总行数。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogFollow {
+    pub added: String,
+    pub total_lines: usize,
+}
+
+fn parse_log_follow(output: &str) -> Result<LogFollow, String> {
+    let (head, rest) = match output.split_once('\n') {
+        Some((head, rest)) => (head, rest.to_string()),
+        None => (output, String::new()),
+    };
+    let total = head
+        .trim()
+        .strip_prefix("@@FOLLOW@@")
+        .and_then(|text| text.strip_suffix('|'))
+        .and_then(|text| text.parse::<usize>().ok())
+        .ok_or_else(|| "日志跟随输出异常。".to_string())?;
+    Ok(LogFollow {
+        added: rest,
+        total_lines: total,
+    })
+}
+
+/// 增量读取日志：只取 since_line 之后新增的行（尾部按字节截断），返回当前总行数。
+/// since_line 为 None 时只返回总行数（用于定位跟随起点）。
+pub fn fetch_log_follow(
+    settings: &Settings,
+    path: &str,
+    since_line: Option<usize>,
+) -> Result<LogFollow, String> {
+    if path.trim().is_empty() {
+        return Err("日志路径为空。".to_string());
+    }
+    let quoted = shell_quote(path);
+    let tail_cmd = match since_line {
+        Some(since) => format!(
+            "if [ {since} -lt \"$total\" ]; then tail -n +{from} {quoted} | tail -c 262144; fi\n",
+            since = since,
+            from = since + 1,
+        ),
+        None => String::new(),
+    };
+    let remote = format!(
+        "test -f {quoted} || {{ echo '@@FOLLOW@@-1|'; exit 3; }}\n\
+         total=$(wc -l < {quoted})\n\
+         echo \"@@FOLLOW@@$total|\"\n\
+         {tail_cmd}",
+    );
+    let output = run_ssh(settings, &remote)?;
+    parse_log_follow(&output)
+}
+
 pub fn find_log_candidates(
     settings: &Settings,
     work_dir: &str,
@@ -1042,6 +1095,17 @@ mod tests {
         assert_eq!(parse_timeout_secs(Some("9999")), 120);
         assert_eq!(parse_timeout_secs(Some("1")), 2);
         assert_eq!(parse_timeout_secs(Some("abc")), SSH_ATTEMPT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn parses_log_follow_output() {
+        let follow = parse_log_follow("@@FOLLOW@@120|\nline a\nline b\n").unwrap();
+        assert_eq!(follow.total_lines, 120);
+        assert_eq!(follow.added, "line a\nline b\n");
+        let empty = parse_log_follow("@@FOLLOW@@5|").unwrap();
+        assert_eq!(empty.total_lines, 5);
+        assert_eq!(empty.added, "");
+        assert!(parse_log_follow("garbage").is_err());
     }
 
     #[test]

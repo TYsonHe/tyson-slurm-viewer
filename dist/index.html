@@ -137,6 +137,7 @@
             <button class="settings-tab active" data-settings-tab="connection">连接设置</button>
             <button class="settings-tab" data-settings-tab="scheduler">定时提醒</button>
             <button class="settings-tab" data-settings-tab="auto-refresh">自动刷新</button>
+            <button class="settings-tab" data-settings-tab="cache">缓存</button>
             <button class="settings-tab" data-settings-tab="nodes">节点展示</button>
           </nav>
           <div class="settings-panels">
@@ -219,6 +220,23 @@
                 </div>
               </div>
               <p class="hint">支持 5–3600 秒。顶部“自动刷新”复选框会同步此开关。</p>
+            </section>
+
+            <section class="settings-panel" data-settings-panel="cache">
+              <h3>缓存</h3>
+              <p class="panel-desc">任务列表、详情和日志的本地缓存：先回缓存、后台自动拉新，重复查看几乎不用等待。</p>
+              <div class="form-grid">
+                <label for="setting-cache-dir">缓存保存位置</label>
+                <input id="setting-cache-dir" type="text" placeholder="留空 = 默认位置" autocomplete="off" />
+                <label for="setting-cache-keep">保留份数（每范围）</label>
+                <input id="setting-cache-keep" type="number" min="1" max="10" step="1" />
+                <label for="setting-cache-max-mb">空间上限</label>
+                <div class="interval-row">
+                  <input id="setting-cache-max-mb" type="number" min="10" max="500" step="10" />
+                  <span>MB（超出后自动删最旧）</span>
+                </div>
+              </div>
+              <p class="hint">每类最多 10 份（快照按 active / 24h / 7d 各算），默认上限 50 MB。修改后点击页面底部“保存并应用”。</p>
             </section>
 
             <section class="settings-panel" data-settings-panel="nodes">

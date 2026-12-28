@@ -4,7 +4,7 @@ use chrono::{Duration, Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageQuery {
     pub work_dir: String,
     pub days: u32,
@@ -22,7 +22,7 @@ fn default_group_by() -> String {
     "both".to_string()
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageGroup {
     pub work_dir: String,
     pub job_name: String,
@@ -32,7 +32,7 @@ pub struct UsageGroup {
     pub peak_gpu: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageStats {
     pub work_dir: String,
     pub name_query: String,

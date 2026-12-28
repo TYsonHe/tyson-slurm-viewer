@@ -1787,3 +1787,9 @@ button {
     white-space: normal;
   }
 }
+
+/* 虚拟滚动占位行 */
+.jobs-table tbody tr.virtual-spacer td {
+  padding: 0;
+  border: none;
+}

@@ -14,6 +14,12 @@ pub struct Settings {
     pub log_lines: usize,
     pub auto_refresh_enabled: bool,
     pub auto_refresh_seconds: u32,
+    /// 缓存保存位置；留空 = 默认位置（桌面：APPDATA\TysonSlurmViewer\cache；网页：数据目录/cache）。
+    pub cache_dir: String,
+    /// 每个快照范围保留的份数，最多 10 份。
+    pub cache_keep: u32,
+    /// 缓存目录空间上限（MB），超出后从最旧文件开始删除。
+    pub cache_max_mb: u32,
     pub monitor: MonitorSettings,
 }
 
@@ -82,6 +88,9 @@ impl Default for Settings {
             log_lines: 600,
             auto_refresh_enabled: false,
             auto_refresh_seconds: 30,
+            cache_dir: String::new(),
+            cache_keep: 10,
+            cache_max_mb: 50,
             monitor: MonitorSettings::default(),
         }
     }
@@ -93,6 +102,14 @@ impl Settings {
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         base.join("TysonSlurmViewer").join("settings.json")
+    }
+
+    /// 默认缓存目录：与配置文件同级的 cache/。
+    pub fn default_cache_dir() -> PathBuf {
+        Self::config_path()
+            .parent()
+            .map(|parent| parent.join("cache"))
+            .unwrap_or_else(|| PathBuf::from("cache"))
     }
 
     pub fn load() -> Self {
@@ -148,6 +165,9 @@ impl Settings {
         self.job_prefix = self.job_prefix.trim().to_string();
         self.log_lines = self.log_lines.clamp(50, 5000);
         self.auto_refresh_seconds = self.auto_refresh_seconds.clamp(5, 3600);
+        self.cache_dir = self.cache_dir.trim().to_string();
+        self.cache_keep = self.cache_keep.clamp(1, 10);
+        self.cache_max_mb = self.cache_max_mb.clamp(10, 500);
         self.monitor.normalize();
     }
 }
@@ -164,5 +184,19 @@ mod tests {
         custom.job_prefix = "  tyson  ".to_string();
         custom.normalize();
         assert_eq!(custom.job_prefix, "tyson");
+    }
+
+    #[test]
+    fn cache_settings_are_bounded() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.cache_keep, 10);
+        assert_eq!(settings.cache_max_mb, 50);
+        settings.cache_keep = 99;
+        settings.cache_max_mb = 5;
+        settings.cache_dir = "  D:/tmp/cache  ".to_string();
+        settings.normalize();
+        assert_eq!(settings.cache_keep, 10);
+        assert_eq!(settings.cache_max_mb, 10);
+        assert_eq!(settings.cache_dir, "D:/tmp/cache");
     }
 }

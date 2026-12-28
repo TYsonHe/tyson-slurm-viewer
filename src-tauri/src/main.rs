@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cache;
 mod config;
 mod monitor;
 mod slurm;
 mod usage;
 
+use cache::{Cache, CacheConfig, JobKind};
 use config::Settings;
 use monitor::{MonitorService, MonitorStatus};
-use slurm::{ClusterNode, HistoryRange, JobBundle, JobDetails, Snapshot};
+use slurm::{ClusterNode, HistoryRange, JobBundle, JobDetails, LogFollow, Snapshot};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -16,6 +19,79 @@ use tauri::{Manager, State};
 struct AppState {
     settings: Arc<Mutex<Settings>>,
     monitor: MonitorService,
+    cache: Arc<Cache>,
+}
+
+/// 缓存有效期：与网页版后台刷新周期一致。
+const CACHE_TTL_SECS: u64 = 120;
+
+fn cache_config(settings: &Settings) -> CacheConfig {
+    let dir = if settings.cache_dir.trim().is_empty() {
+        Settings::default_cache_dir()
+    } else {
+        std::path::PathBuf::from(settings.cache_dir.trim())
+    };
+    CacheConfig {
+        dir,
+        keep: settings.cache_keep as usize,
+        max_bytes: settings.cache_max_mb as u64 * 1024 * 1024,
+    }
+}
+
+fn spawn_snapshot_refresh(
+    cache: Arc<Cache>,
+    settings: Settings,
+    key: &'static str,
+    range: HistoryRange,
+) {
+    if cache.refreshing_snapshots.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        match slurm::fetch_snapshot(&settings, range) {
+            Ok(snapshot) => match serde_json::to_value(&snapshot) {
+                Ok(value) => cache.store_snapshot(key, value),
+                Err(error) => cache.record_error(&format!("序列化 {key} 快照失败：{error}")),
+            },
+            Err(error) => cache.record_error(&format!("刷新 {key} 快照失败：{error}")),
+        }
+        cache.refreshing_snapshots.store(false, Ordering::SeqCst);
+    });
+}
+
+fn spawn_nodes_refresh(cache: Arc<Cache>, settings: Settings) {
+    if cache.refreshing_nodes.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        match slurm::fetch_available_nodes(&settings) {
+            Ok(nodes) => match serde_json::to_value(&nodes) {
+                Ok(value) => cache.store_nodes(value),
+                Err(error) => cache.record_error(&format!("序列化节点列表失败：{error}")),
+            },
+            Err(error) => cache.record_error(&format!("刷新节点列表失败：{error}")),
+        }
+        cache.refreshing_nodes.store(false, Ordering::SeqCst);
+    });
+}
+
+fn spawn_job_refresh(cache: Arc<Cache>, settings: Settings, job_id: String, kind: JobKind) {
+    if cache.prefetch_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = match kind {
+            JobKind::Details => slurm::fetch_job_details(&settings, &job_id)
+                .and_then(|details| serde_json::to_value(&details).map_err(|e| e.to_string())),
+            JobKind::Bundles => slurm::fetch_job_bundle(&settings, &job_id)
+                .and_then(|bundle| serde_json::to_value(&bundle).map_err(|e| e.to_string())),
+        };
+        match result {
+            Ok(value) => cache.store_job(kind, &job_id, value),
+            Err(error) => cache.record_error(&format!("刷新任务 {job_id} 缓存失败：{error}")),
+        }
+        cache.prefetch_running.store(false, Ordering::SeqCst);
+    });
 }
 
 #[tauri::command]
@@ -57,6 +133,8 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Setti
         .map_err(|_| "保存配置失败：配置锁异常。".to_string())?;
     *guard = settings.clone();
     drop(guard);
+    state.cache.reconfigure(cache_config(&settings));
+    state.cache.invalidate_lists();
     state.monitor.notify_config_changed(false);
     Ok(settings)
 }
@@ -65,46 +143,107 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Setti
 async fn fetch_snapshot(
     state: State<'_, AppState>,
     range: String,
-) -> Result<Snapshot, String> {
+    force: Option<bool>,
+    since: Option<String>,
+) -> Result<Option<Snapshot>, String> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
         .clone();
     let range = HistoryRange::from_key(&range);
-    tauri::async_runtime::spawn_blocking(move || slurm::fetch_snapshot(&settings, range))
+    let key = cache::range_key(range);
+    let cache = state.cache.clone();
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.latest_snapshot(key) {
+            let since = since.unwrap_or_default();
+            if !since.is_empty() && cache::snapshot_content_hash(&entry.value) == since {
+                return Ok(None);
+            }
+            if entry.saved_at + CACHE_TTL_SECS <= cache::now_secs() {
+                spawn_snapshot_refresh(cache.clone(), settings.clone(), key, range);
+            }
+            return serde_json::from_value(entry.value)
+                .map(Some)
+                .map_err(|error| format!("缓存快照解析失败：{error}"));
+        }
+    }
+    let snapshot = tauri::async_runtime::spawn_blocking(move || slurm::fetch_snapshot(&settings, range))
         .await
-        .map_err(|error| format!("后台查询线程失败：{error}"))?
+        .map_err(|error| format!("后台查询线程失败：{error}"))??;
+    if let Ok(value) = serde_json::to_value(&snapshot) {
+        cache.store_snapshot(key, value);
+    }
+    Ok(Some(snapshot))
 }
 
 #[tauri::command]
 async fn fetch_job_details(
     state: State<'_, AppState>,
     job_id: String,
+    force: Option<bool>,
 ) -> Result<JobDetails, String> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
         .clone();
-    tauri::async_runtime::spawn_blocking(move || slurm::fetch_job_details(&settings, &job_id))
+    let cache = state.cache.clone();
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.job(JobKind::Details, &job_id) {
+            if entry.saved_at + CACHE_TTL_SECS <= cache::now_secs() {
+                spawn_job_refresh(cache.clone(), settings.clone(), job_id.clone(), JobKind::Details);
+            }
+            return serde_json::from_value(entry.value)
+                .map_err(|error| format!("缓存详情解析失败：{error}"));
+        }
+    }
+    let job_id_for_task = job_id.clone();
+    let details = tauri::async_runtime::spawn_blocking(move || {
+        slurm::fetch_job_details(&settings, &job_id_for_task)
+    })
         .await
-        .map_err(|error| format!("后台详情线程失败：{error}"))?
+        .map_err(|error| format!("后台详情线程失败：{error}"))??;
+    if let Ok(value) = serde_json::to_value(&details) {
+        cache.store_job(JobKind::Details, &job_id, value);
+    }
+    Ok(details)
 }
 
 #[tauri::command]
 async fn fetch_job_bundle(
     state: State<'_, AppState>,
     job_id: String,
+    force: Option<bool>,
 ) -> Result<JobBundle, String> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
         .clone();
-    tauri::async_runtime::spawn_blocking(move || slurm::fetch_job_bundle(&settings, &job_id))
+    let cache = state.cache.clone();
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.job(JobKind::Bundles, &job_id) {
+            if entry.saved_at + CACHE_TTL_SECS <= cache::now_secs() {
+                spawn_job_refresh(cache.clone(), settings.clone(), job_id.clone(), JobKind::Bundles);
+            }
+            return serde_json::from_value(entry.value)
+                .map_err(|error| format!("缓存日志解析失败：{error}"));
+        }
+    }
+    let job_id_for_task = job_id.clone();
+    let bundle = tauri::async_runtime::spawn_blocking(move || {
+        slurm::fetch_job_bundle(&settings, &job_id_for_task)
+    })
         .await
-        .map_err(|error| format!("后台详情线程失败：{error}"))?
+        .map_err(|error| format!("后台详情线程失败：{error}"))??;
+    if let Ok(details) = serde_json::to_value(&bundle.details) {
+        cache.store_job(JobKind::Details, &job_id, details);
+    }
+    if let Ok(value) = serde_json::to_value(&bundle) {
+        cache.store_job(JobKind::Bundles, &job_id, value);
+    }
+    Ok(bundle)
 }
 
 #[tauri::command]
@@ -120,6 +259,22 @@ async fn fetch_log_tail(
         .clone();
     let lines = lines.unwrap_or(settings.log_lines);
     tauri::async_runtime::spawn_blocking(move || slurm::fetch_log_tail(&settings, &path, lines))
+        .await
+        .map_err(|error| format!("后台日志线程失败：{error}"))?
+}
+
+#[tauri::command]
+async fn fetch_log_follow(
+    state: State<'_, AppState>,
+    path: String,
+    since_line: Option<usize>,
+) -> Result<LogFollow, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || slurm::fetch_log_follow(&settings, &path, since_line))
         .await
         .map_err(|error| format!("后台日志线程失败：{error}"))?
 }
@@ -198,30 +353,63 @@ fn send_test_notification() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn fetch_available_nodes(state: State<'_, AppState>) -> Result<Vec<ClusterNode>, String> {
+async fn fetch_available_nodes(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<ClusterNode>, String> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
         .clone();
-    tauri::async_runtime::spawn_blocking(move || slurm::fetch_available_nodes(&settings))
+    let cache = state.cache.clone();
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.nodes() {
+            if entry.saved_at + CACHE_TTL_SECS <= cache::now_secs() {
+                spawn_nodes_refresh(cache.clone(), settings.clone());
+            }
+            return serde_json::from_value(entry.value)
+                .map_err(|error| format!("缓存节点列表解析失败：{error}"));
+        }
+    }
+    let nodes = tauri::async_runtime::spawn_blocking(move || slurm::fetch_available_nodes(&settings))
         .await
-        .map_err(|error| format!("后台节点列表线程失败：{error}"))?
+        .map_err(|error| format!("后台节点列表线程失败：{error}"))??;
+    if let Ok(value) = serde_json::to_value(&nodes) {
+        cache.store_nodes(value);
+    }
+    Ok(nodes)
 }
 
 #[tauri::command]
 async fn fetch_usage_stats(
     state: State<'_, AppState>,
     query: usage::UsageQuery,
+    force: Option<bool>,
 ) -> Result<usage::UsageStats, String> {
     let settings = state
         .settings
         .lock()
         .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
         .clone();
-    tauri::async_runtime::spawn_blocking(move || usage::fetch_usage_stats(&settings, query))
+    let cache = state.cache.clone();
+    let cache_key = cache::usage_cache_key(
+        &serde_json::to_string(&query).unwrap_or_default(),
+        cache::now_secs() / cache::USAGE_BUCKET_SECS,
+    );
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.usage(&cache_key) {
+            return serde_json::from_value(entry.value)
+                .map_err(|error| format!("缓存统计解析失败：{error}"));
+        }
+    }
+    let stats = tauri::async_runtime::spawn_blocking(move || usage::fetch_usage_stats(&settings, query))
         .await
-        .map_err(|error| format!("后台统计线程失败：{error}"))?
+        .map_err(|error| format!("后台统计线程失败：{error}"))??;
+    if let Ok(value) = serde_json::to_value(&stats) {
+        cache.store_usage(&cache_key, value);
+    }
+    Ok(stats)
 }
 
 fn main() {
@@ -242,9 +430,15 @@ fn main() {
 
     tauri::Builder::default()
         .setup(|app| {
-            let settings = Arc::new(Mutex::new(Settings::load()));
+            let loaded = Settings::load();
+            let cache = Arc::new(Cache::new(cache_config(&loaded)));
+            let settings = Arc::new(Mutex::new(loaded));
             let monitor = MonitorService::start(app.handle().clone(), settings.clone());
-            app.manage(AppState { settings, monitor });
+            app.manage(AppState {
+                settings,
+                monitor,
+                cache,
+            });
             setup_tray(app)?;
             if let Some(window) = app.get_webview_window("main") {
                 let app_handle = app.handle().clone();
@@ -266,6 +460,7 @@ fn main() {
             fetch_job_details,
             fetch_job_bundle,
             fetch_log_tail,
+            fetch_log_follow,
             fetch_available_nodes,
             fetch_usage_stats,
             get_monitor_status,

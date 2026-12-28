@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../../src-tauri/src/cache.rs"]
+mod cache;
 #[path = "../../src-tauri/src/config.rs"]
 mod config;
 #[path = "../../src-tauri/src/slurm.rs"]
@@ -13,331 +15,63 @@ mod slurm;
 #[path = "../../src-tauri/src/usage.rs"]
 mod usage;
 
+use cache::JobKind;
 use config::Settings;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 struct AppState {
     settings: Mutex<Settings>,
     config_path: PathBuf,
     dist_dir: PathBuf,
-    cache: Cache,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    cache: cache::Cache,
+    cache_interval: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 每个范围保留的快照份数下限（内存与磁盘一致），可由环境变量调大。
-const CACHE_KEEP_MIN: usize = 10;
-/// 详情 / 日志 bundle 的缓存份数。
-const JOB_CACHE_KEEP: usize = 20;
-/// 日志 bundle 返回缓存后触发异步刷新的阈值（秒）：显式再次“加载日志”会强制拉新。
-const BUNDLE_REFRESH_SECS: u64 = 30;
-const SNAPSHOT_KEYS: [&str; 3] = ["active", "24h", "7d"];
-
-/// 磁盘文件名用的进程内递增序号，避免同一秒写入多个快照时互相覆盖。
-static CACHE_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug)]
-struct CacheEntry {
-    saved_at: u64,
-    value: Value,
-}
-
-/// 后台缓存：快照按范围保留环形缓冲，任务详情 / 日志 bundle 按任务号各保留最近若干份，
-/// 全部落盘到 `cache/` 目录，重启后加载回来继续用。
-struct Cache {
-    dir: PathBuf,
-    interval_secs: u64,
-    keep: usize,
-    snapshots: Mutex<BTreeMap<String, VecDeque<CacheEntry>>>,
-    details: Mutex<BTreeMap<String, CacheEntry>>,
-    bundles: Mutex<BTreeMap<String, CacheEntry>>,
-    nodes: Mutex<Option<CacheEntry>>,
-    last_cycle_at: Mutex<Option<u64>>,
-    last_error: Mutex<Option<String>>,
-    refreshing_snapshots: AtomicBool,
-    refreshing_nodes: AtomicBool,
-    prefetch_running: AtomicBool,
-}
-
-impl Cache {
-    fn new(dir: PathBuf, interval_secs: u64, keep: usize) -> Self {
-        Self {
-            dir,
-            interval_secs,
-            keep: keep.max(CACHE_KEEP_MIN),
-            snapshots: Mutex::new(BTreeMap::new()),
-            details: Mutex::new(BTreeMap::new()),
-            bundles: Mutex::new(BTreeMap::new()),
-            nodes: Mutex::new(None),
-            last_cycle_at: Mutex::new(None),
-            last_error: Mutex::new(None),
-            refreshing_snapshots: AtomicBool::new(false),
-            refreshing_nodes: AtomicBool::new(false),
-            prefetch_running: AtomicBool::new(false),
-        }
-    }
-}
-
+/// 快照/详情缓存的有效期（秒）：超过后请求先回缓存、后台异步刷新。
 fn parse_interval(text: Option<&str>) -> u64 {
     text.and_then(|text| text.trim().parse::<u64>().ok())
         .map(|secs| secs.clamp(10, 3600))
         .unwrap_or(120)
 }
 
-fn parse_keep(text: Option<&str>) -> usize {
-    text.and_then(|text| text.trim().parse::<usize>().ok())
-        .map(|keep| keep.clamp(10, 200))
-        .unwrap_or(12)
-}
-
-fn range_cache_key(range: slurm::HistoryRange) -> &'static str {
-    match range {
-        slurm::HistoryRange::ActiveOnly => "active",
-        slurm::HistoryRange::Hours24 => "24h",
-        slurm::HistoryRange::Days7 => "7d",
-    }
-}
-
-fn cache_entry_json(entry: &CacheEntry) -> Value {
-    json!({"saved_at": entry.saved_at, "value": entry.value})
-}
-
-fn entry_from_json(value: &Value) -> Option<CacheEntry> {
-    Some(CacheEntry {
-        saved_at: value.get("saved_at")?.as_u64()?,
-        value: value.get("value")?.clone(),
-    })
-}
-
-fn write_cache_file(path: &Path, entry: &CacheEntry) {
-    let Ok(text) = serde_json::to_string(&cache_entry_json(entry)) else {
-        return;
-    };
-    let temp = path.with_extension("json.tmp");
-    if fs::write(&temp, &text).is_ok() {
-        let _ = fs::rename(&temp, path);
-    }
-}
-
-fn read_cache_file(path: &Path) -> Option<CacheEntry> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    entry_from_json(&value)
-}
-
-/// 快照文件名形如 `active-<unix秒>-<序号>.json`，返回其中的 unix 秒。
-fn snapshot_file_stamp(name: &str, key: &str) -> Option<u64> {
-    let rest = name.strip_prefix(&format!("{key}-"))?.strip_suffix(".json")?;
-    rest.split('-').next()?.parse::<u64>().ok()
-}
-
-fn store_snapshot(cache: &Cache, key: &str, value: Value) {
-    let entry = CacheEntry {
-        saved_at: now_secs(),
-        value,
-    };
-    {
-        let mut map = lock(&cache.snapshots);
-        let ring = map.entry(key.to_string()).or_default();
-        ring.push_back(entry.clone());
-        while ring.len() > cache.keep {
-            ring.pop_front();
-        }
-    }
-    let dir = cache.dir.join("snapshots");
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let seq = CACHE_FILE_SEQ.fetch_add(1, Ordering::SeqCst);
-    write_cache_file(&dir.join(format!("{key}-{}-{seq}.json", entry.saved_at)), &entry);
-    prune_snapshot_files(&dir, key, cache.keep);
-}
-
-fn prune_snapshot_files(dir: &Path, key: &str, keep: usize) {
-    let mut stamps: Vec<(u64, PathBuf)> = Vec::new();
-    if let Ok(items) = fs::read_dir(dir) {
-        for item in items.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            if let Some(stamp) = snapshot_file_stamp(&name, key) {
-                stamps.push((stamp, item.path()));
-            }
-        }
-    }
-    stamps.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in stamps.into_iter().skip(keep) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn count_snapshot_files(dir: &Path, key: &str) -> usize {
-    fs::read_dir(dir)
-        .map(|items| {
-            items
-                .flatten()
-                .filter(|item| snapshot_file_stamp(&item.file_name().to_string_lossy(), key).is_some())
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-fn latest_snapshot(cache: &Cache, key: &str) -> Option<CacheEntry> {
-    lock(&cache.snapshots).get(key).and_then(|ring| ring.back()).cloned()
-}
-
-fn job_cache_map<'a>(cache: &'a Cache, kind: &str) -> &'a Mutex<BTreeMap<String, CacheEntry>> {
-    if kind == "bundles" {
-        &cache.bundles
+/// 缓存配置：设置里的保存位置优先，其次环境变量，最后数据目录下的 cache/。
+/// 份数无论来源一律不超过 10 份。
+fn resolve_cache_config(settings: &Settings, config_path: &Path) -> cache::CacheConfig {
+    let dir = if !settings.cache_dir.trim().is_empty() {
+        PathBuf::from(settings.cache_dir.trim())
+    } else if let Ok(dir) = env::var("TYSON_SLURM_VIEWER_CACHE_DIR") {
+        PathBuf::from(dir)
     } else {
-        &cache.details
-    }
-}
-
-fn job_entry(cache: &Cache, kind: &str, job_id: &str) -> Option<CacheEntry> {
-    lock(job_cache_map(cache, kind)).get(job_id).cloned()
-}
-
-fn store_job_entry(cache: &Cache, kind: &str, job_id: &str, value: Value) {
-    if !slurm::validate_job_id(job_id) {
-        return;
-    }
-    let entry = CacheEntry {
-        saved_at: now_secs(),
-        value,
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/opt/tyson-slurm-viewer"))
+            .join("cache")
     };
-    let map = job_cache_map(cache, kind);
-    let mut guard = lock(map);
-    guard.insert(job_id.to_string(), entry.clone());
-    while guard.len() > JOB_CACHE_KEEP {
-        let oldest = guard
-            .iter()
-            .min_by_key(|(_, item)| item.saved_at)
-            .map(|(id, _)| id.clone());
-        match oldest {
-            Some(id) => {
-                guard.remove(&id);
-                let _ = fs::remove_file(cache.dir.join(kind).join(format!("{id}.json")));
-            }
-            None => break,
-        }
-    }
-    drop(guard);
-    let dir = cache.dir.join(kind);
-    if fs::create_dir_all(&dir).is_ok() {
-        write_cache_file(&dir.join(format!("{job_id}.json")), &entry);
+    // 份数以设置为准（界面上限 10 份）；保留位置的优先级：设置 > 环境变量 > 默认目录。
+    let keep = (settings.cache_keep as usize).min(cache::CACHE_KEEP_MAX);
+    cache::CacheConfig {
+        dir,
+        keep,
+        max_bytes: settings.cache_max_mb as u64 * 1024 * 1024,
     }
 }
 
-fn store_nodes(cache: &Cache, value: Value) {
-    let entry = CacheEntry {
-        saved_at: now_secs(),
-        value,
-    };
-    *lock(&cache.nodes) = Some(entry.clone());
-    if fs::create_dir_all(&cache.dir).is_ok() {
-        write_cache_file(&cache.dir.join("available_nodes.json"), &entry);
-    }
-}
-
-fn record_cache_error(cache: &Cache, error: &str) {
-    *lock(&cache.last_error) = Some(error.to_string());
-}
-
-fn load_cache_from_disk(cache: &Cache) {
-    // 快照：snapshots/<range>-<unix秒>-<序号>.json
-    let dir = cache.dir.join("snapshots");
-    let mut per_key: BTreeMap<String, Vec<(u64, CacheEntry)>> = BTreeMap::new();
-    if let Ok(items) = fs::read_dir(&dir) {
-        for item in items.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            let Some(key) = SNAPSHOT_KEYS
-                .iter()
-                .find(|key| snapshot_file_stamp(&name, key).is_some())
-            else {
-                continue;
-            };
-            let stamp = snapshot_file_stamp(&name, key).unwrap_or(0);
-            if let Some(entry) = read_cache_file(&item.path()) {
-                per_key.entry((*key).to_string()).or_default().push((stamp, entry));
-            }
-        }
-    }
-    {
-        let mut map = lock(&cache.snapshots);
-        for (key, mut items) in per_key {
-            items.sort_by_key(|(stamp, _)| *stamp);
-            let mut ring: VecDeque<CacheEntry> = items.into_iter().map(|(_, entry)| entry).collect();
-            while ring.len() > cache.keep {
-                ring.pop_front();
-            }
-            map.insert(key, ring);
-        }
-    }
-    prune_snapshot_files(&dir, "active", cache.keep);
-    prune_snapshot_files(&dir, "24h", cache.keep);
-    prune_snapshot_files(&dir, "7d", cache.keep);
-
-    // 详情 / 日志 bundle：<job_id>.json
-    for kind in ["details", "bundles"] {
-        let dir = cache.dir.join(kind);
-        let mut map = lock(job_cache_map(cache, kind));
-        if let Ok(items) = fs::read_dir(&dir) {
-            for item in items.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                let Some(job_id) = name.strip_suffix(".json") else {
-                    continue;
-                };
-                if !slurm::validate_job_id(job_id) {
-                    continue;
-                }
-                if let Some(entry) = read_cache_file(&item.path()) {
-                    map.insert(job_id.to_string(), entry);
-                }
-            }
-        }
-        while map.len() > JOB_CACHE_KEEP {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, item)| item.saved_at)
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(id) => {
-                    map.remove(&id);
-                    let _ = fs::remove_file(cache.dir.join(kind).join(format!("{id}.json")));
-                }
-                None => break,
-            }
-        }
-    }
-
-    // 可用节点列表
-    if let Some(entry) = read_cache_file(&cache.dir.join("available_nodes.json")) {
-        *lock(&cache.nodes) = Some(entry);
-    }
-}
-
-fn invalidate_list_caches(cache: &Cache) {
-    lock(&cache.snapshots).clear();
-    *lock(&cache.nodes) = None;
-}
+/// 返回缓存后触发异步刷新的阈值（秒）：日志 bundle 要求更灵一些。
+const BUNDLE_REFRESH_SECS: u64 = 30;
 
 /// 刷新可用节点列表（single-flight：后台与请求触发的刷新不重叠）。
 fn refresh_nodes(state: &AppState, settings: &Settings) {
@@ -346,10 +80,10 @@ fn refresh_nodes(state: &AppState, settings: &Settings) {
     }
     match slurm::fetch_available_nodes(settings) {
         Ok(nodes) => match serde_json::to_value(&nodes) {
-            Ok(value) => store_nodes(&state.cache, value),
-            Err(error) => record_cache_error(&state.cache, &format!("序列化节点列表失败：{error}")),
+            Ok(value) => state.cache.store_nodes(value),
+            Err(error) => state.cache.record_error(&format!("序列化节点列表失败：{error}")),
         },
-        Err(error) => record_cache_error(&state.cache, &format!("刷新节点列表失败：{error}")),
+        Err(error) => state.cache.record_error(&format!("刷新节点列表失败：{error}")),
     }
     state.cache.refreshing_nodes.store(false, Ordering::SeqCst);
 }
@@ -371,15 +105,13 @@ fn refresh_snapshots(state: &AppState, settings: &Settings) -> Vec<String> {
                     active_jobs = snapshot.jobs.iter().map(|job| job.id.clone()).collect();
                 }
                 match serde_json::to_value(&snapshot) {
-                    Ok(value) => store_snapshot(&state.cache, key, value),
+                    Ok(value) => state.cache.store_snapshot(key, value),
                     Err(error) => {
-                        record_cache_error(&state.cache, &format!("序列化 {key} 快照失败：{error}"))
+                        state.cache.record_error(&format!("序列化 {key} 快照失败：{error}"))
                     }
                 }
             }
-            Err(error) => {
-                record_cache_error(&state.cache, &format!("刷新 {key} 快照失败：{error}"))
-            }
+            Err(error) => state.cache.record_error(&format!("刷新 {key} 快照失败：{error}")),
         }
     }
     state.cache.refreshing_snapshots.store(false, Ordering::SeqCst);
@@ -394,22 +126,22 @@ fn prefetch_one_job(state: &AppState, settings: &Settings, job_id: &str) {
     match slurm::fetch_job_bundle(settings, job_id) {
         Ok(bundle) => {
             if let Ok(details) = serde_json::to_value(&bundle.details) {
-                store_job_entry(&state.cache, "details", job_id, details);
+                state.cache.store_job(JobKind::Details, job_id, details);
             }
             match serde_json::to_value(&bundle) {
-                Ok(value) => store_job_entry(&state.cache, "bundles", job_id, value),
-                Err(error) => {
-                    record_cache_error(&state.cache, &format!("序列化任务 {job_id} 日志失败：{error}"))
-                }
+                Ok(value) => state.cache.store_job(JobKind::Bundles, job_id, value),
+                Err(error) => state
+                    .cache
+                    .record_error(&format!("序列化任务 {job_id} 日志失败：{error}")),
             }
         }
-        Err(error) => {
-            record_cache_error(&state.cache, &format!("预取任务 {job_id} 失败：{error}"))
-        }
+        Err(error) => state
+            .cache
+            .record_error(&format!("预取任务 {job_id} 失败：{error}")),
     }
 }
 
-/// 用少量并行 worker 预取一批任务；SSH 已不设全局锁，可并发执行。
+/// 用少量并行 worker 预取一批任务；SSH 不设全局锁，可并发执行。
 fn prefetch_job_caches(state: &Arc<AppState>, settings: &Settings, job_ids: Vec<String>) {
     if job_ids.is_empty() {
         return;
@@ -441,7 +173,7 @@ fn refresh_cycle(state: &Arc<AppState>) {
     refresh_nodes(state, &settings);
     let active_jobs = refresh_snapshots(state, &settings);
     prefetch_job_caches(state, &settings, active_jobs);
-    *lock(&state.cache.last_cycle_at) = Some(now_secs());
+    *lock(&state.cache.last_cycle_at) = Some(cache::now_secs());
 }
 
 /// 缓存过期时的异步刷新：先把缓存返回给请求方，后台慢慢拉新（single-flight）。
@@ -475,54 +207,20 @@ fn spawn_job_prefetch(state: &Arc<AppState>, job_id: String) {
 }
 
 fn cache_status(state: &AppState) -> Value {
-    let cache = &state.cache;
-    let mut snapshots = serde_json::Map::new();
-    for key in SNAPSHOT_KEYS {
-        let (count, newest) = {
-            let guard = lock(&cache.snapshots);
-            let ring = guard.get(key);
-            (
-                ring.map(|ring| ring.len()).unwrap_or(0),
-                ring.and_then(|ring| ring.back()).map(|entry| entry.saved_at),
-            )
-        };
-        snapshots.insert(
-            (*key).to_string(),
-            json!({
-                "count": count,
-                "newest_saved_at": newest,
-                "disk_files": count_snapshot_files(&cache.dir.join("snapshots"), key),
-            }),
-        );
+    let mut status = state.cache.status_json();
+    if let Some(map) = status.as_object_mut() {
+        map.insert("interval_secs".to_string(), json!(state.cache_interval));
     }
-    let job_stats = |map: &Mutex<BTreeMap<String, CacheEntry>>| {
-        let guard = lock(map);
-        json!({
-            "count": guard.len(),
-            "newest_saved_at": guard.values().map(|entry| entry.saved_at).max(),
-        })
-    };
-    json!({
-        "interval_secs": cache.interval_secs,
-        "keep_per_range": cache.keep,
-        "job_keep": JOB_CACHE_KEEP,
-        "cache_dir": cache.dir.display().to_string(),
-        "last_cycle_at": *lock(&cache.last_cycle_at),
-        "last_error": *lock(&cache.last_error),
-        "refreshing": {
-            "snapshots": cache.refreshing_snapshots.load(Ordering::SeqCst),
-            "nodes": cache.refreshing_nodes.load(Ordering::SeqCst),
-            "prefetch": cache.prefetch_running.load(Ordering::SeqCst),
-        },
-        "snapshots": Value::Object(snapshots),
-        "details": job_stats(&cache.details),
-        "bundles": job_stats(&cache.bundles),
-        "nodes": {
-            "count": lock(&cache.nodes).is_some() as u32,
-            "newest_saved_at": lock(&cache.nodes).as_ref().map(|entry| entry.saved_at),
-        },
-    })
+    status
 }
+
+/// 给出站快照附上内容哈希，前端下次用 since 传回即可跳过无变化的传输。
+fn with_snapshot_hash(mut value: Value) -> Value {
+    let hash = cache::snapshot_content_hash(&value);
+    value["_hash"] = json!(hash);
+    value
+}
+
 fn main() {
     let config_path = PathBuf::from(
         env::var("TYSON_SLURM_VIEWER_CONFIG")
@@ -533,26 +231,17 @@ fn main() {
             .unwrap_or_else(|_| "/opt/tyson-slurm-viewer/dist".to_string()),
     );
     let bind = env::var("TYSON_SLURM_VIEWER_BIND").unwrap_or_else(|_| "0.0.0.0:18085".to_string());
-    let cache_dir = env::var("TYSON_SLURM_VIEWER_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            config_path
-                .parent()
-                .unwrap_or_else(|| Path::new("/opt/tyson-slurm-viewer"))
-                .join("cache")
-        });
     let cache_interval =
         parse_interval(env::var("TYSON_SLURM_VIEWER_CACHE_INTERVAL").ok().as_deref());
-    let cache_keep = parse_keep(env::var("TYSON_SLURM_VIEWER_CACHE_KEEP").ok().as_deref());
 
     let settings = load_settings(&config_path);
-    let cache = Cache::new(cache_dir, cache_interval, cache_keep);
-    load_cache_from_disk(&cache);
+    let cache = cache::Cache::new(resolve_cache_config(&settings, &config_path));
     let state = Arc::new(AppState {
         settings: Mutex::new(settings),
         config_path,
         dist_dir,
         cache,
+        cache_interval,
     });
 
     let listener = match TcpListener::bind(&bind) {
@@ -574,7 +263,7 @@ fn main() {
         let state = Arc::clone(&state);
         thread::spawn(move || loop {
             refresh_cycle(&state);
-            thread::sleep(Duration::from_secs(state.cache.interval_secs));
+            thread::sleep(Duration::from_secs(state.cache_interval));
         });
     }
 
@@ -697,8 +386,11 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
                 .map_err(|_| "保存配置失败：配置锁异常。".to_string())?;
             *guard = next.clone();
             drop(guard);
-            // 节点列表变了，清掉列表类缓存并让后台重新拉一轮。
-            invalidate_list_caches(&state.cache);
+            // 缓存配置/节点列表可能变了：应用新配置，清掉列表类缓存并让后台重新拉一轮。
+            state
+                .cache
+                .reconfigure(resolve_cache_config(&next, &state.config_path));
+            state.cache.invalidate_lists();
             let background = Arc::clone(state);
             thread::spawn(move || refresh_cycle(&background));
             serde_json::to_value(&next).map_err(|e| e.to_string())
@@ -706,26 +398,31 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
 
         "fetch_snapshot" => {
             let range = slurm::HistoryRange::from_key(&arg_str("range"));
-            let key = range_cache_key(range);
+            let key = cache::range_key(range);
+            let since = arg_str("since");
             if !arg_force("force") {
-                if let Some(entry) = latest_snapshot(&state.cache, key) {
-                    if entry.saved_at + state.cache.interval_secs <= now_secs() {
+                if let Some(entry) = state.cache.latest_snapshot(key) {
+                    // 数据内容没变化：回 null，前端保留现有列表（省掉大传输）。
+                    if !since.is_empty() && cache::snapshot_content_hash(&entry.value) == since {
+                        return Ok(Value::Null);
+                    }
+                    if entry.saved_at + state.cache_interval <= cache::now_secs() {
                         spawn_snapshot_refresh(state);
                     }
-                    return Ok(entry.value);
+                    return Ok(with_snapshot_hash(entry.value));
                 }
             }
             let snapshot = slurm::fetch_snapshot(&current, range)?;
             let value = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
-            store_snapshot(&state.cache, key, value.clone());
-            Ok(value)
+            state.cache.store_snapshot(key, value.clone());
+            Ok(with_snapshot_hash(value))
         }
 
         "fetch_job_details" => {
             let job_id = arg_str("jobId");
             if !arg_force("force") {
-                if let Some(entry) = job_entry(&state.cache, "details", &job_id) {
-                    if entry.saved_at + state.cache.interval_secs <= now_secs() {
+                if let Some(entry) = state.cache.job(JobKind::Details, &job_id) {
+                    if entry.saved_at + state.cache_interval <= cache::now_secs() {
                         spawn_job_prefetch(state, job_id.clone());
                     }
                     return Ok(entry.value);
@@ -733,15 +430,15 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             }
             let details = slurm::fetch_job_details(&current, &job_id)?;
             let value = serde_json::to_value(details).map_err(|e| e.to_string())?;
-            store_job_entry(&state.cache, "details", &job_id, value.clone());
+            state.cache.store_job(JobKind::Details, &job_id, value.clone());
             Ok(value)
         }
 
         "fetch_job_bundle" => {
             let job_id = arg_str("jobId");
             if !arg_force("force") {
-                if let Some(entry) = job_entry(&state.cache, "bundles", &job_id) {
-                    if entry.saved_at + BUNDLE_REFRESH_SECS <= now_secs() {
+                if let Some(entry) = state.cache.job(JobKind::Bundles, &job_id) {
+                    if entry.saved_at + BUNDLE_REFRESH_SECS <= cache::now_secs() {
                         spawn_job_prefetch(state, job_id.clone());
                     }
                     return Ok(entry.value);
@@ -749,10 +446,10 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             }
             let bundle = slurm::fetch_job_bundle(&current, &job_id)?;
             if let Ok(details) = serde_json::to_value(&bundle.details) {
-                store_job_entry(&state.cache, "details", &job_id, details);
+                state.cache.store_job(JobKind::Details, &job_id, details);
             }
             let value = serde_json::to_value(bundle).map_err(|e| e.to_string())?;
-            store_job_entry(&state.cache, "bundles", &job_id, value.clone());
+            state.cache.store_job(JobKind::Bundles, &job_id, value.clone());
             Ok(value)
         }
 
@@ -767,10 +464,17 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             Ok(Value::String(text))
         }
 
+        "fetch_log_follow" => {
+            let path = arg_str("path");
+            let since_line = args.get("sinceLine").and_then(Value::as_u64).map(|n| n as usize);
+            let follow = slurm::fetch_log_follow(&current, &path, since_line)?;
+            serde_json::to_value(follow).map_err(|e| e.to_string())
+        }
+
         "fetch_available_nodes" => {
             if !arg_force("force") {
-                if let Some(entry) = lock(&state.cache.nodes).clone() {
-                    if entry.saved_at + state.cache.interval_secs <= now_secs() {
+                if let Some(entry) = state.cache.nodes() {
+                    if entry.saved_at + state.cache_interval <= cache::now_secs() {
                         spawn_nodes_refresh(state);
                     }
                     return Ok(entry.value);
@@ -778,7 +482,7 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             }
             let nodes = slurm::fetch_available_nodes(&current)?;
             let value = serde_json::to_value(nodes).map_err(|e| e.to_string())?;
-            store_nodes(&state.cache, value.clone());
+            state.cache.store_nodes(value.clone());
             Ok(value)
         }
 
@@ -787,8 +491,23 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
                 args.get("query").cloned().unwrap_or(Value::Null),
             )
             .map_err(|e| format!("统计参数格式异常：{e}"))?;
+            let query_key = args
+                .get("query")
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let cache_key = cache::usage_cache_key(
+                &query_key,
+                cache::now_secs() / cache::USAGE_BUCKET_SECS,
+            );
+            if !arg_force("force") {
+                if let Some(entry) = state.cache.usage(&cache_key) {
+                    return Ok(entry.value);
+                }
+            }
             let stats = usage::fetch_usage_stats(&current, query)?;
-            serde_json::to_value(stats).map_err(|e| e.to_string())
+            let value = serde_json::to_value(stats).map_err(|e| e.to_string())?;
+            state.cache.store_usage(&cache_key, value.clone());
+            Ok(value)
         }
 
         "get_monitor_status" => Ok(monitor_status(&current)),
@@ -844,25 +563,54 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(300))).ok();
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    accepts_gzip: bool,
+    if_none_match: String,
+    keep_alive: bool,
+    /// 请求头/请求体超限时置为对应状态码，处理时直接拒绝并关闭连接。
+    error: Option<u16>,
+}
 
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+/// 读出一个完整请求；对端关闭或首个请求空闲超时返回 None。
+fn read_request(stream: &mut TcpStream, leftover: &mut Vec<u8>) -> std::io::Result<Option<Request>> {
+    let mut buf: Vec<u8> = std::mem::take(leftover);
     let mut chunk = [0u8; 8192];
     let header_end;
     loop {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&chunk[..read]);
         if let Some(position) = find_bytes(&buf, b"\r\n\r\n") {
             header_end = position;
             break;
         }
         if buf.len() > 64 * 1024 {
-            return respond(&mut stream, 431, "text/plain; charset=utf-8", "headers too large".as_bytes());
+            return Ok(Some(Request {
+                method: String::new(),
+                path: String::new(),
+                body: Vec::new(),
+                accepts_gzip: false,
+                if_none_match: String::new(),
+                keep_alive: false,
+                error: Some(431),
+            }));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(read) => buf.extend_from_slice(&chunk[..read]),
+            Err(error) => {
+                if buf.is_empty()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::ConnectionReset
+                    )
+                {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
         }
     }
 
@@ -870,65 +618,328 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_string();
+    let http_11 = request_line.contains("HTTP/1.1");
 
     let mut content_length = 0usize;
+    let mut accepts_gzip = false;
+    let mut if_none_match = String::new();
+    let mut want_close = false;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().unwrap_or(0);
+        } else if name.eq_ignore_ascii_case("accept-encoding") {
+            accepts_gzip = value
+                .split(',')
+                .any(|token| token.trim().to_ascii_lowercase().starts_with("gzip"));
+        } else if name.eq_ignore_ascii_case("if-none-match") {
+            if_none_match = value.to_string();
+        } else if name.eq_ignore_ascii_case("connection") && value.eq_ignore_ascii_case("close") {
+            want_close = true;
         }
     }
+
+    let mut rest = buf[(header_end + 4).min(buf.len())..].to_vec();
     if content_length > 2 * 1024 * 1024 {
-        return respond(&mut stream, 413, "text/plain; charset=utf-8", "payload too large".as_bytes());
+        return Ok(Some(Request {
+            method,
+            path,
+            body: Vec::new(),
+            accepts_gzip,
+            if_none_match,
+            keep_alive: false,
+            error: Some(413),
+        }));
     }
-    let mut body = buf[(header_end + 4).min(buf.len())..].to_vec();
-    while body.len() < content_length {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            break;
+    while rest.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => rest.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
         }
-        body.extend_from_slice(&chunk[..read]);
     }
-    body.truncate(content_length);
+    let keep_alive = http_11 && !want_close;
+    // 请求体之后多读到的字节是下一个请求（管线化），留给下一轮。
+    let overflow = if rest.len() > content_length {
+        rest.split_off(content_length)
+    } else {
+        Vec::new()
+    };
+    rest.truncate(content_length);
+    *leftover = overflow;
+    Ok(Some(Request {
+        method,
+        path,
+        body: rest,
+        accepts_gzip,
+        if_none_match,
+        keep_alive,
+        error: None,
+    }))
+}
+
+/// 在一条连接上循环处理请求（HTTP/1.1 keep-alive）。
+fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(300))).ok();
+    let mut leftover: Vec<u8> = Vec::new();
+    loop {
+        let request = match read_request(&mut stream, &mut leftover)? {
+            Some(request) => request,
+            None => return Ok(()),
+        };
+        serve_request(&mut stream, &state, &request)?;
+        if !request.keep_alive || request.error.is_some() {
+            return Ok(());
+        }
+        // 后续请求的空闲等待短一些，避免连接长期占用。
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    }
+}
+
+fn serve_request(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    request: &Request,
+) -> std::io::Result<()> {
+    let opts = RespondOptions {
+        gzip: request.accepts_gzip,
+        keep_alive: request.keep_alive,
+        ..RespondOptions::default()
+    };
+    if let Some(status) = request.error {
+        return respond(
+            stream,
+            status,
+            "text/plain; charset=utf-8",
+            b"request too large",
+            &RespondOptions {
+                keep_alive: false,
+                ..opts
+            },
+        );
+    }
+    let (method, path) = (&request.method, &request.path);
 
     if method == "GET" && (path == "/api/health" || path == "/healthz") {
         let payload = json!({"ok": true, "service": "tyson-slurm-viewer-web"}).to_string();
-        return respond(&mut stream, 200, "application/json; charset=utf-8", payload.as_bytes());
+        return respond(stream, 200, "application/json; charset=utf-8", payload.as_bytes(), &opts);
     }
 
     if method == "GET" && path == "/api/cache/status" {
-        let payload = cache_status(&state).to_string();
-        return respond(&mut stream, 200, "application/json; charset=utf-8", payload.as_bytes());
+        let payload = cache_status(state).to_string();
+        return respond(stream, 200, "application/json; charset=utf-8", payload.as_bytes(), &opts);
+    }
+
+    if method == "GET" && path == "/api/events" {
+        return serve_events(stream, state);
     }
 
     if method == "POST" && path == "/api/invoke" {
-        let payload: Value = match serde_json::from_slice(&body) {
+        let payload: Value = match serde_json::from_slice(&request.body) {
             Ok(value) => value,
             Err(error) => {
-                let payload = json!({"ok": false, "error": format!("请求不是合法 JSON：{error}")}).to_string();
-                return respond(&mut stream, 200, "application/json; charset=utf-8", payload.as_bytes());
+                let payload =
+                    json!({"ok": false, "error": format!("请求不是合法 JSON：{error}")}).to_string();
+                return respond(stream, 200, "application/json; charset=utf-8", payload.as_bytes(), &opts);
             }
         };
         let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
         let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
-        let result = dispatch(&state, cmd, &args);
+        let result = dispatch(state, cmd, &args);
         let payload = match result {
             Ok(data) => json!({"ok": true, "data": data}),
             Err(error) => json!({"ok": false, "error": error}),
         }
         .to_string();
-        return respond(&mut stream, 200, "application/json; charset=utf-8", payload.as_bytes());
+        return respond(stream, 200, "application/json; charset=utf-8", payload.as_bytes(), &opts);
     }
 
     if method == "GET" || method == "HEAD" {
-        return serve_static(&mut stream, &state.dist_dir, &path, method == "HEAD");
+        return serve_static(
+            stream,
+            &state.dist_dir,
+            path,
+            method == "HEAD",
+            &opts,
+            &request.if_none_match,
+        );
     }
 
-    respond(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed")
+    respond(stream, 405, "text/plain; charset=utf-8", b"method not allowed", &opts)
+}
+
+/// SSE：推送快照版本变化（后台缓存每轮刷新后 version 变化），前端据此按需拉新。
+fn serve_events(stream: &mut TcpStream, state: &Arc<AppState>) -> std::io::Result<()> {
+    stream.set_write_timeout(None).ok();
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    stream.flush()?;
+    let mut last_version = 0u64;
+    let mut last_ping = Instant::now();
+    loop {
+        let version = state
+            .cache
+            .latest_snapshot("active")
+            .map(|entry| entry.saved_at)
+            .unwrap_or(0);
+        if version != last_version {
+            last_version = version;
+            let payload = format!(
+                "data: {}\n\n",
+                json!({"active": version, "at": cache::now_secs()})
+            );
+            if stream.write_all(payload.as_bytes()).is_err() {
+                return Ok(());
+            }
+            if stream.flush().is_err() {
+                return Ok(());
+            }
+            last_ping = Instant::now();
+        } else if last_ping.elapsed() >= Duration::from_secs(15) {
+            if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            last_ping = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(1500));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RespondOptions<'a> {
+    gzip: bool,
+    keep_alive: bool,
+    cache_control: &'a str,
+    etag: Option<&'a str>,
+}
+
+impl Default for RespondOptions<'_> {
+    fn default() -> Self {
+        Self {
+            gzip: false,
+            keep_alive: true,
+            cache_control: "no-store",
+            etag: None,
+        }
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn compressible(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("image/svg")
+}
+
+fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+/// 客户端 If-None-Match 与当前 ETag 是否命中（支持 `*` 与多值列表）。
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|item| {
+        let item = item.trim().trim_start_matches("W/");
+        item == etag
+    })
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    opts: &RespondOptions,
+) -> std::io::Result<()> {
+    let connection = if opts.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let compressed = if opts.gzip && body.len() >= 512 && compressible(content_type) {
+        gzip_bytes(body)
+    } else {
+        None
+    };
+    let mut header = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nCache-Control: {}\r\nConnection: {connection}\r\n",
+        reason_phrase(status),
+        opts.cache_control,
+    );
+    if let Some(etag) = opts.etag {
+        header.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    let payload: &[u8] = match &compressed {
+        Some(data) => {
+            header.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n");
+            data.as_slice()
+        }
+        None => {
+            if compressible(content_type) {
+                header.push_str("Vary: Accept-Encoding\r\n");
+            }
+            body
+        }
+    };
+    header.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn respond_not_modified(
+    stream: &mut TcpStream,
+    etag: &str,
+    opts: &RespondOptions,
+) -> std::io::Result<()> {
+    let connection = if opts.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let header = format!(
+        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\nConnection: {connection}\r\n\r\n",
+        opts.cache_control,
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.flush()
 }
 
 fn serve_static(
@@ -936,6 +947,8 @@ fn serve_static(
     dist_dir: &Path,
     path: &str,
     head_only: bool,
+    opts: &RespondOptions,
+    if_none_match: &str,
 ) -> std::io::Result<()> {
     let relative = if path == "/" {
         "index.html".to_string()
@@ -947,13 +960,23 @@ fn serve_static(
         || relative.contains('\\')
         || relative.contains('\0')
     {
-        return respond(stream, 404, "text/plain; charset=utf-8", b"not found");
+        return respond(stream, 404, "text/plain; charset=utf-8", b"not found", opts);
     }
     let file_path = dist_dir.join(&relative);
     let data = match fs::read(&file_path) {
         Ok(data) => data,
-        Err(_) => return respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
+        Err(_) => return respond(stream, 404, "text/plain; charset=utf-8", b"not found", opts),
     };
+    let mtime = fs::metadata(&file_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{mtime}-{}\"", data.len());
+    if !if_none_match.is_empty() && etag_matches(if_none_match, &etag) {
+        return respond_not_modified(stream, &etag, opts);
+    }
     let content_type = match file_path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -965,40 +988,21 @@ fn serve_static(
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-        data.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    if !head_only {
-        stream.write_all(&data)?;
-    }
-    stream.flush()
-}
-
-fn respond(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        _ => "OK",
+    let opts = RespondOptions {
+        cache_control: "no-cache",
+        etag: Some(&etag),
+        ..*opts
     };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    if head_only {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nETag: {etag}\r\nVary: Accept-Encoding\r\nConnection: {}\r\n\r\n",
+            data.len(),
+            if opts.keep_alive { "keep-alive" } else { "close" },
+        );
+        stream.write_all(header.as_bytes())?;
+        return stream.flush();
+    }
+    respond(stream, 200, content_type, &data, &opts)
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1014,64 +1018,29 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
-    fn temp_cache_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tyson-cache-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
     #[test]
-    fn parses_cache_env_settings() {
+    fn parses_cache_interval() {
         assert_eq!(parse_interval(None), 120);
         assert_eq!(parse_interval(Some("45")), 45);
         assert_eq!(parse_interval(Some("1")), 10);
         assert_eq!(parse_interval(Some("99999")), 3600);
-        assert_eq!(parse_keep(None), 12);
-        // 每个范围至少保留 10 份快照。
-        assert_eq!(parse_keep(Some("3")), 10);
-        assert_eq!(parse_keep(Some("30")), 30);
     }
 
     #[test]
-    fn keeps_recent_snapshots_and_prunes_disk() {
-        let dir = temp_cache_dir("ring");
-        let cache = Cache::new(dir.clone(), 120, 10);
-        for seq in 0..14 {
-            store_snapshot(&cache, "active", json!({"seq": seq}));
-        }
-        let ring = lock(&cache.snapshots).get("active").cloned().unwrap();
-        assert_eq!(ring.len(), 10);
-        assert_eq!(ring.front().unwrap().value["seq"], 4);
-        assert_eq!(ring.back().unwrap().value["seq"], 13);
-        assert_eq!(count_snapshot_files(&dir.join("snapshots"), "active"), 10);
-        let _ = fs::remove_dir_all(&dir);
-    }
+    fn cache_config_respects_settings_bounds() {
+        let mut settings = Settings::default();
+        settings.cache_dir = "  /data/my-cache  ".to_string();
+        settings.cache_keep = 99;
+        settings.cache_max_mb = 30;
+        let config = resolve_cache_config(&settings, Path::new("/opt/tyson-slurm-viewer/data/settings.json"));
+        assert_eq!(config.dir, PathBuf::from("/data/my-cache"));
+        // 份数一律不超过 10 份。
+        assert_eq!(config.keep, 10);
+        assert_eq!(config.max_bytes, 30 * 1024 * 1024);
 
-    #[test]
-    fn loads_snapshot_ring_from_disk() {
-        let dir = temp_cache_dir("load");
-        let cache = Cache::new(dir.clone(), 120, 12);
-        store_snapshot(&cache, "24h", json!({"seq": 1}));
-        store_snapshot(&cache, "24h", json!({"seq": 2}));
-
-        let reloaded = Cache::new(dir.clone(), 120, 12);
-        load_cache_from_disk(&reloaded);
-        let ring = lock(&reloaded.snapshots).get("24h").cloned().unwrap();
-        assert_eq!(ring.len(), 2);
-        assert_eq!(ring.front().unwrap().value["seq"], 1);
-        assert_eq!(ring.back().unwrap().value["seq"], 2);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stores_job_entries_under_validated_ids() {
-        let dir = temp_cache_dir("jobs");
-        let cache = Cache::new(dir.clone(), 120, 12);
-        store_job_entry(&cache, "details", "5218745_2", json!({"job_id": "5218745_2"}));
-        store_job_entry(&cache, "details", "../escape", json!({"job_id": "bad"}));
-        assert!(job_entry(&cache, "details", "5218745_2").is_some());
-        assert!(job_entry(&cache, "details", "../escape").is_none());
-        assert!(!dir.join("details").join("..").join("escape.json").exists());
-        let _ = fs::remove_dir_all(&dir);
+        let mut empty = Settings::default();
+        empty.cache_dir = String::new();
+        let config = resolve_cache_config(&empty, Path::new("/opt/tyson-slurm-viewer/data/settings.json"));
+        assert_eq!(config.dir, PathBuf::from("/opt/tyson-slurm-viewer/data/cache"));
     }
 }

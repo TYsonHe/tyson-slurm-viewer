@@ -2,6 +2,8 @@
   "use strict";
 
   const ALL_NODES = "全部节点";
+  // 超过这个行数就启用窗口化渲染（虚拟滚动）。
+  const VIRTUAL_ROW_THRESHOLD = 60;
   const RUNNING_STATES = new Set([
     "RUNNING",
     "COMPLETING",
@@ -35,6 +37,9 @@
     log_lines: 600,
     auto_refresh_enabled: false,
     auto_refresh_seconds: 30,
+    cache_dir: "",
+    cache_keep: 10,
+    cache_max_mb: 50,
     monitor: {
       enabled: true,
       interval_minutes: 20,
@@ -48,6 +53,7 @@
   const state = {
     settings: null,
     snapshot: { nodes: [], jobs: [], fetched_at: "" },
+    snapshotHash: "",
     selectedId: null,
     details: null,
     stdoutLog: null,
@@ -66,6 +72,7 @@
     loadingLogs: false,
     loadingCandidate: false,
     logsLoaded: false,
+    logFollow: null,
     error: "",
     detailError: "",
   };
@@ -90,6 +97,7 @@
   let availableNodesError = "";
   let currentSettingsTab = "connection";
   let lastAutoRefreshAt = 0;
+  let jobsRowHeight = 0;
   let usageResult = null;
   let usageLoading = false;
   let usageError = "";
@@ -126,6 +134,7 @@
       jobCounts: $id("job-counts"),
       nodeHint: $id("node-hint"),
       jobsBody: $id("jobs-body"),
+      tableWrap: $id("table-wrap"),
       emptyState: $id("empty-state"),
       detailEmpty: $id("detail-empty"),
       detailContent: $id("detail-content"),
@@ -138,6 +147,9 @@
       settingsNav: $id("settings-nav"),
       settingAutoRefresh: $id("setting-auto-refresh"),
       settingAutoRefreshSeconds: $id("setting-auto-refresh-seconds"),
+      settingCacheDir: $id("setting-cache-dir"),
+      settingCacheKeep: $id("setting-cache-keep"),
+      settingCacheMaxMb: $id("setting-cache-max-mb"),
       schedulerStatusCard: $id("scheduler-status-card"),
       schedulerInterval: $id("scheduler-interval"),
       schedulerRefresh: $id("scheduler-refresh"),
@@ -357,28 +369,57 @@
     els.nodeHint.classList.toggle("hidden", state.nodeFilter === ALL_NODES);
 
     clear(els.jobsBody);
-    for (const job of rows) {
-      const tr = document.createElement("tr");
-      tr.dataset.jobId = job.id;
-      if (job.id === state.selectedId) tr.classList.add("selected");
-      tr.title = `${job.name || ""}  ·  ${job.state || ""}`;
-
-      const stateCell = document.createElement("td");
-      stateCell.append(
-        make("span", `state-badge ${stateClass(job.state)}`, baseState(job.state)),
-      );
-      tr.append(stateCell);
-
-      tr.append(make("td", "mono", job.id || "-"));
-      tr.append(make("td", "job-name", job.name || "-"));
-      const nodeCell = make("td", job.nodes ? "" : "muted-cell", job.nodes || "待分配");
-      tr.append(nodeCell);
-      tr.append(make("td", "", job.gpus > 0 ? String(job.gpus) : "-"));
-      tr.append(make("td", "", job.elapsed || "-"));
-      tr.append(make("td", "", compactTime(job.start) || "-"));
-      els.jobsBody.append(tr);
+    if (rows.length <= VIRTUAL_ROW_THRESHOLD) {
+      for (const job of rows) els.jobsBody.append(buildJobRow(job));
+      els.emptyState.classList.toggle("hidden", rows.length > 0);
+      return;
     }
+    // 大列表：只渲染可视窗口附近的行，上下用占位行撑住滚动高度。
+    const rowHeight = jobsRowHeight || 44;
+    const viewport = els.tableWrap.clientHeight || 600;
+    const scrollTop = els.tableWrap.scrollTop || 0;
+    const visible = Math.ceil(viewport / rowHeight) + 10;
+    const start = Math.max(0, Math.floor(scrollTop / rowHeight) - 5);
+    const end = Math.min(rows.length, start + visible);
+    if (start > 0) els.jobsBody.append(makeJobSpacer(start * rowHeight));
+    for (const job of rows.slice(start, end)) els.jobsBody.append(buildJobRow(job));
+    if (end < rows.length) els.jobsBody.append(makeJobSpacer((rows.length - end) * rowHeight));
+    const firstRow = els.jobsBody.querySelector("tr:not(.virtual-spacer)");
+    if (firstRow && firstRow.offsetHeight) jobsRowHeight = firstRow.offsetHeight;
     els.emptyState.classList.toggle("hidden", rows.length > 0);
+  }
+
+  function buildJobRow(job) {
+    const tr = document.createElement("tr");
+    tr.dataset.jobId = job.id;
+    if (job.id === state.selectedId) tr.classList.add("selected");
+    tr.title = `${job.name || ""}  ·  ${job.state || ""}`;
+
+    const stateCell = document.createElement("td");
+    stateCell.append(
+      make("span", `state-badge ${stateClass(job.state)}`, baseState(job.state)),
+    );
+    tr.append(stateCell);
+
+    tr.append(make("td", "mono", job.id || "-"));
+    tr.append(make("td", "job-name", job.name || "-"));
+    tr.append(make("td", job.nodes ? "" : "muted-cell", job.nodes || "待分配"));
+    tr.append(make("td", "", job.gpus > 0 ? String(job.gpus) : "-"));
+    tr.append(make("td", "", job.elapsed || "-"));
+    tr.append(make("td", "", compactTime(job.start) || "-"));
+    return tr;
+  }
+
+  function makeJobSpacer(height) {
+    const tr = document.createElement("tr");
+    tr.className = "virtual-spacer";
+    const td = document.createElement("td");
+    td.colSpan = 7;
+    td.style.height = `${Math.max(0, height)}px`;
+    td.style.padding = "0";
+    td.style.border = "none";
+    tr.append(td);
+    return tr;
   }
 
   function updateTabs() {
@@ -529,6 +570,20 @@
     refreshButton.dataset.action = "refresh-logs";
     refreshButton.disabled = state.loadingDetail || state.loadingLogs;
     toolbar.append(refreshButton);
+    if (!isError && path) {
+      const followOn = Boolean(
+        state.logFollow && state.logFollow.timer && state.logFollow.path === path,
+      );
+      const followButton = make(
+        "button",
+        `btn${followOn ? " btn-primary" : ""}`,
+        followOn ? "停止跟随" : "跟随",
+      );
+      followButton.dataset.action = "follow-logs";
+      followButton.disabled = state.loadingDetail || state.loadingLogs;
+      followButton.title = "每 2 秒增量拉取新增日志";
+      toolbar.append(followButton);
+    }
     if (state.loadingDetail || state.loadingLogs || state.loadingCandidate) {
       const loading = make("span", "detail-loading");
       loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
@@ -711,12 +766,21 @@
       const snapshot = await invoke("fetch_snapshot", {
         range: state.historyRange,
         force,
+        since: force ? "" : state.snapshotHash || "",
       });
       if (seq !== snapshotSeq) return;
-      state.snapshot = snapshot || { nodes: [], jobs: [], fetched_at: "" };
+      if (!snapshot) {
+        // 内容没变化：保留现有列表，不重新渲染（增量传输）。
+        state.loadingSnapshot = false;
+        renderStatus();
+        return;
+      }
+      state.snapshot = snapshot;
+      state.snapshotHash = snapshot._hash || "";
       state.loadingSnapshot = false;
       renderAll();
       await syncSelection({ forceDetails: refreshDetails });
+      writeUrlState();
     } catch (error) {
       if (seq !== snapshotSeq) return;
       state.error = errText(error);
@@ -765,6 +829,7 @@
 
   async function loadDetails(jobId, { clear = true } = {}) {
     if (!invoke || !jobId) return;
+    stopLogFollow();
     const seq = ++detailSeq;
     logSeq += 1;
     state.selectedId = jobId;
@@ -832,6 +897,57 @@
     if (!state.selectedId) return;
     // 首次加载可命中后台预取缓存；再次点击“加载日志”强制拉取最新日志。
     await loadJobLogs(state.selectedId, { force: Boolean(state.logsLoaded) });
+  }
+
+  function stopLogFollow() {
+    if (state.logFollow && state.logFollow.timer) clearInterval(state.logFollow.timer);
+    state.logFollow = null;
+  }
+
+  async function toggleLogFollow(path) {
+    if (state.logFollow && state.logFollow.timer) {
+      stopLogFollow();
+      renderDetail();
+      return;
+    }
+    if (!invoke || !path) return;
+    try {
+      // 不传 sinceLine 只取总行数，作为跟随起点。
+      const meta = await invoke("fetch_log_follow", { path });
+      const start = Number(meta.total_lines) || 0;
+      state.logFollow = { path, lines: start, timer: null };
+      state.logFollow.timer = setInterval(() => pollLogFollow(), 2000);
+      renderDetail();
+      toast(`开始跟随日志（当前 ${start} 行，每 2 秒拉取新增）`);
+    } catch (error) {
+      toast(errText(error));
+    }
+  }
+
+  async function pollLogFollow() {
+    const follow = state.logFollow;
+    if (!follow || !invoke) return;
+    try {
+      const result = await invoke("fetch_log_follow", {
+        path: follow.path,
+        sinceLine: follow.lines,
+      });
+      if (state.logFollow !== follow) return;
+      follow.lines = Number(result.total_lines) || follow.lines;
+      const added = String(result.added || "");
+      if (added.trim()) {
+        const current = state.stdoutLog || "";
+        state.stdoutLog = current ? current + added : added;
+        if (state.stdoutLog.length > 600000) {
+          state.stdoutLog = state.stdoutLog.slice(-400000);
+        }
+        renderDetail();
+      }
+    } catch (error) {
+      stopLogFollow();
+      renderDetail();
+      toast(errText(error));
+    }
   }
 
   async function loadCandidateLog(path) {
@@ -973,6 +1089,9 @@
     $id("setting-port").value = settings.port || 10022;
     $id("setting-identity").value = settings.identity || "";
     $id("setting-log-lines").value = settings.log_lines || 600;
+    els.settingCacheDir.value = settings.cache_dir || "";
+    els.settingCacheKeep.value = settings.cache_keep || 10;
+    els.settingCacheMaxMb.value = settings.cache_max_mb || 50;
     settingsSelectedNodes = new Set(settings.nodes || []);
     settingsNodeQuery = "";
     if (els.settingNodeSearch) els.settingNodeSearch.value = "";
@@ -1044,6 +1163,9 @@
     );
     const autoEnabled = els.settingAutoRefresh.checked;
     const autoSeconds = Number(els.settingAutoRefreshSeconds.value);
+    const cacheDir = els.settingCacheDir.value.trim();
+    const cacheKeep = Number(els.settingCacheKeep.value) || 10;
+    const cacheMaxMb = Number(els.settingCacheMaxMb.value) || 50;
     const monitorMinutes = Number(els.schedulerInterval.value);
     const monitorNodes = Array.from(schedulerSelectedNodes);
     const monitorPrefix = els.schedulerPrefix.value.trim();
@@ -1070,6 +1192,14 @@
     }
     if (!Number.isInteger(autoSeconds) || autoSeconds < 5 || autoSeconds > 3600) {
       showSettingsError("自动刷新间隔必须是 5 到 3600 之间的整数秒。");
+      return;
+    }
+    if (!Number.isInteger(cacheKeep) || cacheKeep < 1 || cacheKeep > 10) {
+      showSettingsError("缓存保留份数必须是 1 到 10 之间的整数。");
+      return;
+    }
+    if (!Number.isInteger(cacheMaxMb) || cacheMaxMb < 10 || cacheMaxMb > 500) {
+      showSettingsError("缓存空间上限必须是 10 到 500 之间的整数 MB。");
       return;
     }
     if (!Number.isInteger(monitorMinutes) || monitorMinutes < 1 || monitorMinutes > 1440) {
@@ -1104,6 +1234,9 @@
       log_lines: logLines,
       auto_refresh_enabled: autoEnabled,
       auto_refresh_seconds: autoSeconds,
+      cache_dir: cacheDir,
+      cache_keep: cacheKeep,
+      cache_max_mb: cacheMaxMb,
       monitor,
     };
     try {
@@ -1771,16 +1904,19 @@
       state.nodeFilter = event.target.value;
       renderAll();
       await syncSelection();
+      writeUrlState();
     });
     els.prefixFilter.addEventListener("input", async (event) => {
       if (state.settings) state.settings.job_prefix = event.target.value;
       renderAll();
       await syncSelection();
+      writeUrlState();
     });
     els.stateFilter.addEventListener("change", async (event) => {
       state.stateFilter = event.target.value;
       renderAll();
       await syncSelection();
+      writeUrlState();
     });
     els.historyFilter.addEventListener("change", async (event) => {
       state.historyRange = event.target.value;
@@ -1799,6 +1935,13 @@
         await refreshLogs();
         return;
       }
+      const followButton = event.target.closest("[data-action='follow-logs']");
+      if (followButton) {
+        await toggleLogFollow(
+          state.resolvedStdoutPath || (state.details && state.details.stdout_path) || "",
+        );
+        return;
+      }
       const chip = event.target.closest("[data-candidate-index]");
       if (chip) {
         const index = Number(chip.dataset.candidateIndex);
@@ -1812,7 +1955,22 @@
       const jobId = tr.dataset.jobId;
       if (!jobId) return;
       await loadDetails(jobId, { clear: true });
+      writeUrlState();
     });
+
+    // 虚拟滚动：滚动时按帧重绘可视窗口。
+    let jobsScrollRaf = 0;
+    els.tableWrap.addEventListener(
+      "scroll",
+      () => {
+        if (jobsScrollRaf) return;
+        jobsScrollRaf = requestAnimationFrame(() => {
+          jobsScrollRaf = 0;
+          if (filteredJobs().length > VIRTUAL_ROW_THRESHOLD) renderJobsTable();
+        });
+      },
+      { passive: true },
+    );
 
     window.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
@@ -1844,6 +2002,7 @@
     if (!state.settings || !Array.isArray(state.settings.nodes)) {
       state.settings = { ...DEFAULT_SETTINGS };
     }
+    readUrlState();
     applySettingsToControls();
     renderAll();
     refreshSchedulerStatus();
@@ -1851,6 +2010,7 @@
     await refreshSnapshot({ refreshDetails: false });
     lastAutoRefreshAt = Date.now();
     loadAvailableNodes();
+    connectSnapshotStream();
     setInterval(() => {
       if (!state.autoRefresh || state.loadingSnapshot) return;
       const seconds =
@@ -1862,6 +2022,50 @@
         refreshSnapshot({ refreshDetails: false });
       }
     }, 1000);
+  }
+
+  function connectSnapshotStream() {
+    // 网页版：SSE 监听后台缓存刷新，数据变化时按需拉增量；自动刷新轮询保留作兜底。
+    if (!window.__TYSON_WEB__ || typeof EventSource === "undefined") return;
+    const source = new EventSource("/api/events");
+    source.onmessage = () => {
+      if (!state.autoRefresh || state.loadingSnapshot) return;
+      refreshSnapshot({ refreshDetails: false });
+    };
+    source.onerror = () => {
+      // 浏览器自动重连；期间自动刷新轮询仍在工作。
+    };
+  }
+
+  function writeUrlState() {
+    // 网页版：把范围/选中任务/筛选写进 URL，刷新和分享都能直达。
+    if (!window.__TYSON_WEB__ || !window.history || !window.history.replaceState) return;
+    const params = new URLSearchParams();
+    if (state.historyRange && state.historyRange !== "active") params.set("range", state.historyRange);
+    if (state.selectedId) params.set("job", state.selectedId);
+    if (state.nodeFilter && state.nodeFilter !== ALL_NODES) params.set("node", state.nodeFilter);
+    if (state.stateFilter && state.stateFilter !== "all") params.set("state", state.stateFilter);
+    const q = (state.settings && state.settings.job_prefix) || "";
+    if (q) params.set("q", q);
+    const query = params.toString();
+    window.history.replaceState(null, "", query ? `${location.pathname}?${query}` : location.pathname);
+  }
+
+  function readUrlState() {
+    if (!window.__TYSON_WEB__) return;
+    const params = new URLSearchParams(location.search);
+    const range = params.get("range");
+    if (["active", "24h", "7d"].includes(range)) state.historyRange = range;
+    const job = params.get("job");
+    if (job && /^[0-9]+(_[0-9]+)?$/.test(job)) state.selectedId = job;
+    const node = params.get("node");
+    if (node && /^[A-Za-z0-9._\[\]-]+$/.test(node)) state.nodeFilter = node;
+    const status = (params.get("state") || "").toLowerCase();
+    if (["running", "pending", "completed", "failed"].includes(status)) {
+      state.stateFilter = status;
+    }
+    const q = params.get("q");
+    if (q && state.settings) state.settings.job_prefix = q.slice(0, 64);
   }
 
   if (document.readyState === "loading") {

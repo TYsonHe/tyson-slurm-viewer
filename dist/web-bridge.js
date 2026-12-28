@@ -45,6 +45,7 @@
   }
 
   window.__TAURI__ = { core: { invoke } };
+  window.__TYSON_WEB__ = true;
 
   function applyWebTweaks() {
     const style = document.createElement("style");
