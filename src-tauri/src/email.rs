@@ -401,9 +401,6 @@ mod tests {
             notify_start: false,
             notify_success: true,
             notify_failure: true,
-            webhook_kind: "none".to_string(),
-            webhook_url: String::new(),
-            webhook_enabled: false,
         };
         send_mail(
             &settings,

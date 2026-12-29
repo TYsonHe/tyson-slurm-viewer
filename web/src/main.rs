@@ -14,8 +14,6 @@ mod config;
 mod email;
 #[path = "../../src-tauri/src/slurm.rs"]
 mod slurm;
-#[path = "../../src-tauri/src/webhook.rs"]
-mod webhook;
 #[path = "../../src-tauri/src/usage.rs"]
 mod usage;
 
@@ -658,45 +656,6 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             let value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
             state.cache.store_usage(&cache_key, value.clone());
             Ok(value)
-        }
-
-        "test_webhook" => {
-            webhook::send_test(&arg_str("kind"), &arg_str("url")).map(|_| json!({ "ok": true }))
-        }
-
-        // 网页版由浏览器端扫描触发：把通知内容（标题 + 行）发给服务器，由服务器 POST 到群机器人。
-        "send_webhook" => {
-            let kind = arg_str("kind");
-            let url = arg_str("url");
-            let title = arg_str("title");
-            let lines: Vec<String> = args
-                .get("lines")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            {
-                let mut runtime = lock(&state.email_runtime);
-                let now = cache::now_secs();
-                if let Some(last) = runtime.last_notify_at {
-                    if now < last + 1 {
-                        return Err("通知发送过于频繁，请稍后再试。".to_string());
-                    }
-                }
-                runtime.last_notify_at = Some(now);
-            }
-            let result = webhook::send_webhook(&kind, &url, &title, &lines);
-            if let Err(error) = &result {
-                if let Ok(mut runtime) = state.email_runtime.lock() {
-                    runtime.last_error = Some(format!("群机器人发送失败：{error}"));
-                }
-            }
-            result.map(|_| json!({ "ok": true }))
         }
 
         // 浏览器扫描到新开始运行的任务后调用：用管理员邮箱发送“任务开始”邮件。

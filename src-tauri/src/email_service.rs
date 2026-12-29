@@ -4,12 +4,11 @@
 //! 读取活跃任务（squeue）→ 与上一轮基线比较：
 //! - 新出现/开始运行的任务 → 任务开始提醒（可选）
 //! - 消失的任务去 24h 快照（sacct）确认终态 → 成功/失败分开提醒
-//! 过滤条件：任务名关键词 + 节点列表；提醒渠道：邮件（SMTP）+ 群机器人（企业微信/钉钉/飞书）。
+//! 过滤条件：任务名关键词 + 节点列表；提醒渠道：邮件（SMTP）。
 
 use crate::config::{next_scan_at, EmailSettings, Settings};
 use crate::email;
 use crate::slurm::{self, HistoryRange, JobRow};
-use crate::webhook;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -90,15 +89,11 @@ fn save_state(path: &std::path::Path, notified: &[String], status: &EmailRuntime
     }
 }
 
-/// 邮件或群机器人任一可用即视为提醒可用。
+/// 邮件提醒是否可用（已启用 + SMTP 已配置 + 有收件人）。
 fn delivery_active(email_settings: &EmailSettings) -> bool {
-    let email_ready = email_settings.enabled
+    email_settings.enabled
         && email::smtp_ready(email_settings)
-        && !email::parse_recipients(&email_settings.to).is_empty();
-    let webhook_ready = email_settings.webhook_enabled
-        && webhook::valid_kind(email_settings.webhook_kind.trim())
-        && !email_settings.webhook_url.trim().is_empty();
-    email_ready || webhook_ready
+        && !email::parse_recipients(&email_settings.to).is_empty()
 }
 
 /// 上一轮活跃、本轮新开始运行的任务（新出现为 RUNNING，或由 PENDING 变为 RUNNING）。
@@ -181,84 +176,25 @@ pub fn plan_scan(
     planned
 }
 
-fn webhook_message(kind: &str, jobs: &[email::FinishedJobInfo]) -> (String, Vec<String>) {
-    if kind == "started" {
-        let title = format!("Tyson Slurm：任务开始（{} 个）", jobs.len());
-        let lines = jobs
-            .iter()
-            .map(|job| {
-                format!(
-                    "· {} (#{}) — {} · 节点 {} · {} GPU",
-                    job.job_name, job.job_id, job.state, job.nodes, job.gpus
-                )
-            })
-            .collect();
-        (title, lines)
-    } else {
-        let failed = jobs.iter().filter(|job| job.state != "COMPLETED").count();
-        let title = if failed == 0 {
-            format!("Tyson Slurm：任务完成（{} 个）", jobs.len())
-        } else if failed == jobs.len() {
-            format!("Tyson Slurm：任务结束（{} 个，均未成功）", jobs.len())
-        } else {
-            format!("Tyson Slurm：任务结束（{} 个，{} 个未成功）", jobs.len(), failed)
-        };
-        let lines = jobs
-            .iter()
-            .map(|job| {
-                format!(
-                    "· {} (#{}) — {} · 节点 {} · exit {} · 用时 {}",
-                    job.job_name, job.job_id, job.state, job.nodes, job.exit_code, job.elapsed
-                )
-            })
-            .collect();
-        (title, lines)
-    }
-}
-
-/// 按配置投递：邮件（SMTP）+ 群机器人（webhook），任一失败返回错误（两者都会尝试）。
+/// 按配置投递邮件（SMTP）。
 fn deliver(
     email_settings: &EmailSettings,
     kind: &str,
     jobs: &[email::FinishedJobInfo],
 ) -> Result<(), String> {
-    if jobs.is_empty() {
+    if jobs.is_empty() || !email_settings.enabled {
         return Ok(());
     }
-    let mut errors: Vec<String> = Vec::new();
-    let email_ready = email_settings.enabled
-        && email::smtp_ready(email_settings)
-        && !email::parse_recipients(&email_settings.to).is_empty();
-    if email_ready {
-        let to = email::parse_recipients(&email_settings.to);
-        let result = if kind == "started" {
-            email::send_started_jobs(email_settings, &to, jobs)
-        } else {
-            email::send_finished_jobs(email_settings, &to, jobs)
-        };
-        if let Err(error) = result {
-            errors.push(format!("邮件发送失败：{error}"));
-        }
+    let to = email::parse_recipients(&email_settings.to);
+    if to.is_empty() {
+        return Ok(());
     }
-    let webhook_ready = email_settings.webhook_enabled
-        && webhook::valid_kind(email_settings.webhook_kind.trim())
-        && !email_settings.webhook_url.trim().is_empty();
-    if webhook_ready {
-        let (title, lines) = webhook_message(kind, jobs);
-        if let Err(error) = webhook::send_webhook(
-            email_settings.webhook_kind.trim(),
-            email_settings.webhook_url.trim(),
-            &title,
-            &lines,
-        ) {
-            errors.push(format!("群机器人发送失败：{error}"));
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
+    let result = if kind == "started" {
+        email::send_started_jobs(email_settings, &to, jobs)
     } else {
-        Err(errors.join("；"))
-    }
+        email::send_finished_jobs(email_settings, &to, jobs)
+    };
+    result.map_err(|error| format!("邮件发送失败：{error}"))
 }
 
 impl EmailService {

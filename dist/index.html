@@ -279,26 +279,6 @@
                 </div>
                 <p class="hint" id="setting-email-hint"></p>
               </div>
-              <div class="email-account-box webhook-box">
-                <h4>群机器人（可选）</h4>
-                <p class="hint">任务通知同时推送到企业微信 / 钉钉 / 飞书群机器人（网页版与桌面版都可用）；与邮件提醒共用上面的定时扫描、关键词、节点过滤和提醒事件。</p>
-                <div class="form-grid">
-                  <label for="setting-webhook-kind">机器人类型</label>
-                  <select id="setting-webhook-kind">
-                    <option value="none">不启用</option>
-                    <option value="wecom">企业微信</option>
-                    <option value="dingtalk">钉钉</option>
-                    <option value="feishu">飞书</option>
-                  </select>
-                  <label for="setting-webhook-url">Webhook 地址</label>
-                  <input id="setting-webhook-url" type="text" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off" />
-                </div>
-                <div class="email-actions">
-                  <button type="button" class="btn" id="setting-webhook-test">测试群机器人</button>
-                  <span id="setting-webhook-status" class="hint"></span>
-                </div>
-              </div>
-
               <details class="email-admin-box" id="setting-email-admin">
                 <summary id="setting-email-admin-title">管理员：统一发件邮箱（SMTP）</summary>
                 <div class="form-grid">

@@ -322,12 +322,6 @@ pub struct EmailSettings {
     pub notify_success: bool,
     /// 任务失败 / 取消 / 超时等未成功结束时提醒
     pub notify_failure: bool,
-    /// 群机器人：none / wecom / dingtalk / feishu
-    pub webhook_kind: String,
-    /// 群机器人 webhook 地址
-    pub webhook_url: String,
-    /// 是否启用群机器人
-    pub webhook_enabled: bool,
 }
 
 impl Default for EmailSettings {
@@ -347,9 +341,6 @@ impl Default for EmailSettings {
             notify_start: false,
             notify_success: true,
             notify_failure: true,
-            webhook_kind: "none".to_string(),
-            webhook_url: String::new(),
-            webhook_enabled: false,
         }
     }
 }
@@ -378,13 +369,6 @@ impl EmailSettings {
             "ssl".to_string()
         };
         self.nodes = self.nodes.trim().to_string();
-        let webhook_kind = self.webhook_kind.trim().to_lowercase();
-        self.webhook_kind = if ["none", "wecom", "dingtalk", "feishu"].contains(&webhook_kind.as_str()) {
-            webhook_kind
-        } else {
-            "none".to_string()
-        };
-        self.webhook_url = self.webhook_url.trim().to_string();
     }
 
     /// 节点过滤：留空 = 全部节点；否则任务节点列表需命中其中之一。
@@ -596,9 +580,6 @@ mod tests {
         assert!(!settings.email.notify_start);
         assert!(settings.email.notify_success);
         assert!(settings.email.notify_failure);
-        settings.email.webhook_kind = "BOGUS".to_string();
-        settings.normalize();
-        assert_eq!(settings.email.webhook_kind, "none");
         assert!(!valid_scan("daily:25:00"));
         assert_eq!(daily_hhmm("daily:08:05"), Some((8, 5)));
         // 自定义间隔 / 每天 / cron

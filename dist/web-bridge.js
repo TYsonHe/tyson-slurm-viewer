@@ -40,9 +40,6 @@
     "notify_start",
     "notify_success",
     "notify_failure",
-    "webhook_kind",
-    "webhook_url",
-    "webhook_enabled",
   ];
   const DEFAULT_LOCAL_EMAIL = {
     to: "",
@@ -53,9 +50,6 @@
     notify_start: false,
     notify_success: true,
     notify_failure: true,
-    webhook_kind: "none",
-    webhook_url: "",
-    webhook_enabled: false,
   };
 
   function loadLocalSettings() {

@@ -2417,7 +2417,7 @@ button {
   text-overflow: ellipsis;
 }
 
-/* —— 邮件提醒事件 / 群机器人 —— */
+/* —— 邮件提醒事件 —— */
 .email-events {
   display: flex;
   align-items: center;

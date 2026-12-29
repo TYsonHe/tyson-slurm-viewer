@@ -5,7 +5,6 @@ mod config;
 mod email;
 mod email_service;
 mod monitor;
-mod webhook;
 mod slurm;
 mod usage;
 
@@ -546,11 +545,6 @@ async fn fetch_history_stats(
 }
 
 #[tauri::command]
-fn test_webhook(kind: String, url: String) -> Result<(), String> {
-    webhook::send_test(&kind, &url)
-}
-
-#[tauri::command]
 async fn fetch_available_nodes(
     state: State<'_, AppState>,
     force: Option<bool>,
@@ -672,7 +666,6 @@ fn main() {
             send_test_email,
             get_email_status,
             fetch_history_stats,
-            test_webhook,
             save_log_file
         ])
         .run(tauri::generate_context!())

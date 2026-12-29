@@ -217,10 +217,6 @@
       emailNotifyStart: $id("setting-email-notify-start"),
       emailNotifySuccess: $id("setting-email-notify-success"),
       emailNotifyFailure: $id("setting-email-notify-failure"),
-      webhookKind: $id("setting-webhook-kind"),
-      webhookUrl: $id("setting-webhook-url"),
-      webhookTest: $id("setting-webhook-test"),
-      webhookStatus: $id("setting-webhook-status"),
       pendingPanel: $id("pending-panel"),
       statsBtn: $id("stats-btn"),
       statsModal: $id("stats-modal"),
@@ -1955,9 +1951,6 @@
     if (els.emailNotifyStart) els.emailNotifyStart.checked = Boolean(email.notify_start);
     if (els.emailNotifySuccess) els.emailNotifySuccess.checked = email.notify_success !== false;
     if (els.emailNotifyFailure) els.emailNotifyFailure.checked = email.notify_failure !== false;
-    if (els.webhookKind) els.webhookKind.value = email.webhook_kind || "none";
-    if (els.webhookUrl) els.webhookUrl.value = email.webhook_url || "";
-    if (els.webhookStatus) els.webhookStatus.textContent = "";
     if (els.emailScan) {
       const scanValue = email.scan || "1m";
       const isPreset = EMAIL_SCAN_OPTIONS.some((option) => option.value === scanValue);
@@ -2222,13 +2215,12 @@
     clear(els.emailStatusCard);
     const email = (state.settings && state.settings.email) || {};
     const data = emailStatusData || {};
-    const webhookOn = Boolean(email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none");
-    const enabled = Boolean(email.enabled || webhookOn);
+    const enabled = Boolean(email.enabled);
     const head = make("div", "scheduler-status-head");
     head.append(make("span", "scheduler-task-name", "邮件提醒"));
     let badgeClass = "paused";
     let badgeLabel = "未启用";
-    if (enabled && !data.smtp_configured && !webhookOn) {
+    if (enabled && !data.smtp_configured) {
       badgeClass = "missing";
       badgeLabel = "发件邮箱未配置";
     } else if (enabled) {
@@ -2282,12 +2274,6 @@
         .join(" / ") || "无",
     );
     add("节点过滤", String(email.nodes || "").trim() || "全部节点");
-    add(
-      "群机器人",
-      webhookOn
-        ? { wecom: "企业微信", dingtalk: "钉钉", feishu: "飞书" }[email.webhook_kind] || email.webhook_kind
-        : "未启用",
-    );
     els.emailStatusCard.append(grid);
 
     const finished = Array.isArray(data.last_finished) ? data.last_finished : [];
@@ -2355,7 +2341,7 @@
     renderEmailStatusCard();
   }
 
-  // —— 网页版：客户端定时扫描任务状态，发现开始/结束任务后通知管理员邮箱或群机器人 ——
+  // —— 网页版：客户端定时扫描任务状态，发现开始/结束任务后通过管理员邮箱发信 ——
   function emailJobMatches(email, job) {
     const keyword = String(email.keyword || "").trim().toLowerCase();
     if (keyword && !String(job.name || "").toLowerCase().includes(keyword)) return false;
@@ -2373,51 +2359,10 @@
     return true;
   }
 
-  function webhookLines(kind, jobs) {
-    if (kind === "started") {
-      return {
-        title: `Tyson Slurm：任务开始（${jobs.length} 个）`,
-        lines: jobs.map(
-          (job) =>
-            `· ${job.job_name} (#${job.job_id}) — ${job.state} · 节点 ${job.nodes} · ${job.gpus || 0} GPU`,
-        ),
-      };
-    }
-    const failed = jobs.filter((job) => job.state !== "COMPLETED").length;
-    const title =
-      failed === 0
-        ? `Tyson Slurm：任务完成（${jobs.length} 个）`
-        : failed === jobs.length
-          ? `Tyson Slurm：任务结束（${jobs.length} 个，均未成功）`
-          : `Tyson Slurm：任务结束（${jobs.length} 个，${failed} 个未成功）`;
-    return {
-      title,
-      lines: jobs.map(
-        (job) =>
-          `· ${job.job_name} (#${job.job_id}) — ${job.state} · 节点 ${job.nodes} · exit ${job.exit_code} · 用时 ${job.elapsed}`,
-      ),
-    };
-  }
-
-  async function sendWebhookBatch(email, kind, jobs) {
-    if (!email.webhook_enabled || !email.webhook_kind || email.webhook_kind === "none" || !email.webhook_url) return;
-    const message = webhookLines(kind, jobs);
-    await invoke("send_webhook", {
-      kind: email.webhook_kind,
-      url: email.webhook_url,
-      title: message.title,
-      lines: message.lines,
-    });
-  }
-
   async function runEmailScan() {
     if (!invoke || !window.__TYSON_WEB__ || emailScanRunning) return;
     const email = (state.settings && state.settings.email) || {};
-    const emailReady = Boolean(email.enabled && email.to);
-    const webhookReady = Boolean(
-      email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none" && email.webhook_url,
-    );
-    if (!emailReady && !webhookReady) return;
+    if (!email.enabled || !email.to) return;
     emailScanRunning = true;
     try {
       const scanKey = "tyson-web-email-scan-v1";
@@ -2507,13 +2452,10 @@
       let sentNow = false;
       if (started.length) {
         try {
-          if (emailReady) {
-            await invoke("notify_job_started", {
-              email: email.to,
-              jobIds: started.map((job) => job.job_id),
-            });
-          }
-          if (webhookReady) await sendWebhookBatch(email, "started", started);
+          await invoke("notify_job_started", {
+            email: email.to,
+            jobIds: started.map((job) => job.job_id),
+          });
           sentNow = true;
         } catch (error) {
           sendError = errText(error);
@@ -2521,19 +2463,10 @@
       }
       if (newlyNotified.length) {
         try {
-          if (emailReady) {
-            await invoke("notify_job_finished", {
-              email: email.to,
-              jobIds: newlyNotified.map((item) => item.id),
-            });
-          }
-          if (webhookReady) {
-            await sendWebhookBatch(
-              email,
-              "finished",
-              newlyNotified.map((item) => item.info),
-            );
-          }
+          await invoke("notify_job_finished", {
+            email: email.to,
+            jobIds: newlyNotified.map((item) => item.id),
+          });
           for (const item of newlyNotified) notified.push(item.key);
           sentNow = true;
         } catch (error) {
@@ -2585,11 +2518,7 @@
   function emailSchedulerTick() {
     if (!window.__TYSON_WEB__ || !invoke) return;
     const email = (state.settings && state.settings.email) || {};
-    const emailReady = Boolean(email.enabled && email.to);
-    const webhookReady = Boolean(
-      email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none" && email.webhook_url,
-    );
-    if (!emailReady && !webhookReady) return;
+    if (!email.enabled || !email.to) return;
     const now = Date.now();
     if (!emailNextScanAt) emailNextScanAt = nextEmailScanAt(email.scan, now);
     if (now >= emailNextScanAt) {
@@ -2613,25 +2542,6 @@
     } catch (error) {
       els.emailStatus.textContent = "";
       showSettingsError(`测试邮件发送失败：${errText(error)}`);
-    }
-  }
-
-  async function sendWebhookTest() {
-    if (!invoke) return;
-    const kind = els.webhookKind ? els.webhookKind.value : "none";
-    const url = els.webhookUrl ? els.webhookUrl.value.trim() : "";
-    if (kind === "none" || !url) {
-      showSettingsError("请先选择群机器人类型并填写 Webhook 地址。");
-      return;
-    }
-    els.settingsError.classList.add("hidden");
-    if (els.webhookStatus) els.webhookStatus.textContent = "正在发送测试消息…";
-    try {
-      await invoke("test_webhook", { kind, url });
-      if (els.webhookStatus) els.webhookStatus.textContent = "测试消息已发送，请查看群消息。";
-    } catch (error) {
-      if (els.webhookStatus) els.webhookStatus.textContent = "";
-      showSettingsError(`群机器人测试失败：${errText(error)}`);
     }
   }
 
@@ -2698,11 +2608,7 @@
       notify_start: els.emailNotifyStart ? els.emailNotifyStart.checked : false,
       notify_success: els.emailNotifySuccess ? els.emailNotifySuccess.checked : true,
       notify_failure: els.emailNotifyFailure ? els.emailNotifyFailure.checked : true,
-      webhook_kind: els.webhookKind ? els.webhookKind.value || "none" : "none",
-      webhook_url: els.webhookUrl ? els.webhookUrl.value.trim() : "",
-      webhook_enabled: false,
     };
-    email.webhook_enabled = email.webhook_kind !== "none" && Boolean(email.webhook_url);
     let scanValue = (els.emailScan && els.emailScan.value) || "1m";
     if (scanValue === "custom") {
       const custom = (els.emailScanCustom && els.emailScanCustom.value.trim()) || "";
@@ -2770,20 +2676,6 @@
     if (window.__TYSON_WEB__ && email.enabled && !emailAddresses.length) {
       showSettingsError("开启邮件提醒前请填写收件邮箱。");
       return;
-    }
-    if (email.webhook_enabled) {
-      const kind = email.webhook_kind;
-      const url = email.webhook_url;
-      const hostOk =
-        (kind === "wecom" && url.startsWith("https://qyapi.weixin.qq.com/")) ||
-        (kind === "dingtalk" && url.startsWith("https://oapi.dingtalk.com/")) ||
-        (kind === "feishu" && url.startsWith("https://open.feishu.cn/"));
-      if (!hostOk) {
-        showSettingsError(
-          "webhook 地址必须是官方 https 域名（企业微信 qyapi.weixin.qq.com / 钉钉 oapi.dingtalk.com / 飞书 open.feishu.cn）。",
-        );
-        return;
-      }
     }
     if (!window.__TYSON_WEB__ && email.enabled) {
       if (!email.smtp_host) {
@@ -3470,9 +3362,6 @@
     }
     if (els.emailScan) {
       els.emailScan.addEventListener("change", toggleEmailScanCustom);
-    }
-    if (els.webhookTest) {
-      els.webhookTest.addEventListener("click", sendWebhookTest);
     }
     if (els.settingCacheDirPick) {
       els.settingCacheDirPick.addEventListener("click", async () => {
