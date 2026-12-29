@@ -76,14 +76,47 @@ Start-Process .\TysonSlurmViewer.exe
 - 提醒逻辑完全在 Rust 后端运行，不需要外部 PowerShell 脚本
 - 关闭窗口只隐藏到系统托盘，后台线程继续按间隔检查；通过托盘菜单“退出 Tyson Slurm Viewer”才会真正停止
 
+## 任务完成邮件提醒（2026-12-29）
+
+任务结束时（COMPLETED / FAILED / CANCELLED 等）发送邮件通知。使用自己的邮箱 SMTP 发信，**不需要注册账号**。
+
+### 配置步骤（QQ 邮箱为例）
+
+1. 登录 QQ 邮箱网页版 → 设置 → 账户 → 开启“POP3/IMAP/SMTP 服务”，按提示生成 **SMTP 授权码**（授权码不是邮箱登录密码）
+2. 打开 Tyson Slurm Viewer → 设置 → **邮件提醒**
+3. 填写：SMTP 服务器 `smtp.qq.com`、端口 465 / 加密 SSL、发件账号 `你的QQ@qq.com`、SMTP 授权码、收件邮箱、任务名关键词（留空 = 全部任务）
+4. 勾选“启用邮件提醒” → **保存并应用**
+5. 再点“发送测试邮件”，收到测试邮件即配置成功（首次可能进垃圾箱）
+
+163 邮箱同理：`smtp.163.com`、465 / SSL。也支持 587 / STARTTLS；测试用的明文 25 端口见 `web/tools/smtp_sink_test.py`。
+
+### 网页版
+
+- **SMTP 服务器配置是服务器全局的**（存在服务器 `settings.json`，授权码不回传给浏览器）
+- **收件邮箱 + 关键词按浏览器保存**（localStorage），保存设置时自动把订阅注册到服务器（`data/email_subscriptions.json`，界面脱敏显示）；换浏览器/电脑需要重新填写
+- 结束检测在服务器后台刷新时进行（默认每 120 秒一轮）：上一轮活跃任务消失且 24h 快照为终态 → 按订阅关键词匹配发信；**浏览器关闭也能收到**
+- 服务器通过容器内 `curl` 走 SMTP 发信，凭据经标准输入传入，不出现在进程命令行
+- 同一任务对同一邮箱只发一次；首次启动/基线为空时不补发历史任务
+
+### 桌面版
+
+- SMTP 配置、收件邮箱、关键词保存在本机 `%APPDATA%\TysonSlurmViewer\settings.json`（授权码为本机明文）
+- 由“定时提醒”后台监控在任务结束时发信：需保持“定时提醒”启用，并按需要调小检查间隔（默认 20 分钟）；关闭窗口后程序仍在托盘运行
+- 邮件发送失败不会阻止 Windows Toast 通知；最近发信/错误显示在“邮件提醒”页
+
+### 关于账号
+
+- 只读局域网工具不需要注册账号；邮箱地址不是密码，放 localStorage 只影响本机（共用电脑会看到别人填的邮箱）
+- 若以后开放到公网或要防止他人改 SMTP 配置，再加登录鉴权
+
 ## 界面功能
 
-- **统一设置页面**：顶部“设置”打开一个页面，左侧分为“连接设置”“定时提醒”“自动刷新”“节点展示”四个标签
+- **统一设置页面**：顶部“设置”打开一个页面，左侧分为“连接设置”“定时提醒”“自动刷新”“缓存”“邮件提醒”“节点展示”六个标签
 - **动态节点选择**：通过 `sinfo -N -h -o '%N|%P|%t|%G'` 获取集群全部 GPU 节点；顶部“节点”筛选始终列出全部 GPU 节点；在“设置 → 节点展示”中选择节点概览展示哪些节点
 - **节点概览**：在“节点展示”中所选节点的状态、GPU 已分配/总数、CPU 已分配/总数、节点原因
 - **任务筛选**：按节点、任务名搜索、状态和近 24 小时 / 近 7 天历史筛选。任务名搜索默认为空，表示显示全部任务；填入关键词（例如 `tyson` 或 `q1utility`）则显示任务名包含该关键词的任务（不区分大小写）
 - **任务列表**：状态、任务号、任务名、节点、GPU 数、已用时间、开始时间；点击行查看详情
-- **详情面板**：状态、节点、分区、CPU/GPU、用时/时限、开始/结束、退出码、工作目录、提交命令或脚本
+- **详情面板**：状态、节点、分区、CPU/GPU、用时/时限、开始/结束、退出码、工作目录、提交命令或脚本；右上角“× 返回时间轴”可取消选择
 - **日志查看**：
   - 输出日志（StdOut）
   - 错误日志（StdErr）
@@ -95,6 +128,15 @@ Start-Process .\TysonSlurmViewer.exe
 - **手动刷新**：顶部刷新按钮和 F5 只刷新任务列表与节点状态，当前任务详情和日志按需读取
 
 所有远程操作只读：`squeue`、`sacct`、`scontrol show job/node`、`sinfo`、`tail`、`find`，不会提交、取消、修改或重启任何 Slurm 作业。
+
+## 空状态：运行时间轴与取消选择（2026-12-29）
+
+- 打开页面**不再自动选中第一个任务**：右侧默认显示“运行时间轴”，按当前筛选条件展示运行中的任务
+- 每个运行中任务一行：任务名、任务号、节点、GPU 数、已用时间；时间条从开始时间画到“现在”，虚线框表示按时限预计还要运行到的位置；红色竖线是当前时间
+- 时间窗口支持 自适应 / 6 小时 / 12 小时 / 24 小时 切换；自适应以“最早开始 → 现在”为主体（时限可能是 7 天，不会把窗口撑爆）
+- 排队中的任务以 chips 列在下方，点击可查看详情
+- 点击时间条或列表行进入任务详情；详情右上角 **“× 返回时间轴”** 或按 **Esc** 可取消选择回到空状态（URL 的 `job` 参数同步移除）
+- 选中的任务结束或不再符合筛选条件时，自动回到时间轴
 
 ## 性能与懒加载
 
@@ -178,7 +220,7 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 
 本仓库提交完整源码、构建脚本和文档，编译产物不纳入 Git：
 
-- GitHub Releases 提供 `TysonSlurmViewer-v0.3.6-win10-win11.zip`，内含 exe 和本说明
+- GitHub Releases 提供 `TysonSlurmViewer-v0.3.7-win10-win11.zip`，内含 exe 和本说明
 - 本地运行 `build.ps1` 会在项目根目录生成 `TysonSlurmViewer.exe`
 - `dist/`、`src-tauri/`、`build.ps1`、`Cargo.lock` 构成完整可重建源码
 - 构建中间目录 `src-tauri/target` 不纳入 Git，重新编译时会自动生成
@@ -197,7 +239,7 @@ cargo run --manifest-path .\src-tauri\Cargo.toml -- --probe
 - 服务器部署：**Docker 容器 `tyson-slurm-viewer-web`**（镜像 `tyson-slurm-viewer-web:latest`，基于 `alpine:3.20` + `openssh-client`），compose 目录 `/root/tyson-slurm-viewer/`（`Dockerfile`、`docker-compose.yml`、`dist/`、`data/settings.json`）；监听 `0.0.0.0:18085`，`restart: unless-stopped`，healthcheck 走 `/api/health`。
 - 容器挂载：`./data:/opt/tyson-slurm-viewer/data`（设置可写，页面保存会写 `data/settings.json`）、`/root/.ssh/id_ed25519_tongji:/root/.ssh/id_ed25519_tongji:ro`。
 - 服务器到超算使用专用 SSH 密钥 `/root/.ssh/id_ed25519_tongji`（公钥已加入超算 `tjfbb` 的 `authorized_keys`）；`TYSON_SLURM_VIEWER_INSECURE_HOSTKEY=1` 仅用于网页版跳过轮询登录节点的主机指纹校验。
-- 网页版差异：SSH 主机/用户/端口/私钥路径由服务器固定（设置页只读）；Windows 桌面通知与定时提醒在网页版中隐藏（`get_monitor_status` 返回未启用）；自动刷新默认开启 30 秒。
+- 网页版差异：SSH 主机/用户/端口/私钥路径由服务器固定（设置页只读）；Windows 桌面通知与定时提醒在网页版中隐藏（`get_monitor_status` 返回未启用）；自动刷新默认开启 30 秒；邮件提醒的 SMTP 配置为服务器共用，收件邮箱与关键词按浏览器保存并注册为服务器订阅（浏览器关闭也能发信）。
 - **网页版设置按浏览器保存**：节点展示、日志行数、自动刷新、任务名搜索等界面偏好存在各浏览器的 localStorage，每人每台机器独立，互不覆盖（新浏览器默认查看 `gpu4038` + `gpu4039`）；SSH 连接、缓存、监控仍是服务器全局配置。服务器快照查询全部 GPU 节点，页面只按本地偏好展示所选节点。
 - 只读查询命令与桌面版一致（`squeue`、`sacct`、`scontrol`、`sinfo`、`tail`、`find`），不会提交、取消或修改任何 Slurm 作业。
 

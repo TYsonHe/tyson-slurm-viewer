@@ -102,7 +102,7 @@ try:
             time.sleep(0.5)
         print("name result ok:", "划分方式：按任务名" in text, "| has 工作目录 in result:", "工作目录" in text, "| has 任务名 header:", "任务名" in text)
         print("name result:", " ".join(text.split())[:220])
-        shot(r"E:\个人学习\_slurm_usage_name.png")
+        shot(os.path.join(tempfile.gettempdir(), "_slurm_usage_name.png"))
 
         # 按工作目录
         ev("(() => { const s=document.getElementById('usage-group-by'); s.value='work_dir'; s.dispatchEvent(new Event('change',{bubbles:true})); const w=document.getElementById('usage-workdir'); w.value='/share/home/tjfbb/hsk/spec_val/repairdraft/p0'; w.dispatchEvent(new Event('input',{bubbles:true})); return true; })()")
@@ -119,7 +119,7 @@ try:
             time.sleep(0.5)
         print("work_dir result ok:", "划分方式：按工作目录" in text2, "| has 任务名前缀 in result:", "任务名前缀" in text2)
         print("work_dir result:", " ".join(text2.split())[:220])
-        shot(r"E:\个人学习\_slurm_usage_dir.png")
+        shot(os.path.join(tempfile.gettempdir(), "_slurm_usage_dir.png"))
 
         # 主任务列表：任务名搜索（包含匹配）
         ev("document.getElementById('usage-close').click()")

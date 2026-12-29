@@ -2,6 +2,7 @@
 
 mod cache;
 mod config;
+mod email;
 mod monitor;
 mod slurm;
 mod usage;
@@ -436,6 +437,29 @@ fn send_test_notification() -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn send_test_email(state: State<'_, AppState>, email: Option<String>) -> Result<(), String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
+        .clone()
+        .email;
+    let to = match email {
+        Some(text) if !text.trim().is_empty() => email::parse_recipients(&text),
+        _ => email::parse_recipients(&settings.to),
+    };
+    if to.is_empty() {
+        return Err("请先填写收件邮箱。".to_string());
+    }
+    if to.iter().any(|item| !email::is_valid_email(item)) {
+        return Err("收件邮箱格式不正确。".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || email::send_test(&settings, &to))
+        .await
+        .map_err(|error| format!("后台邮件线程失败：{error}"))?
+}
+
+#[tauri::command]
 async fn fetch_available_nodes(
     state: State<'_, AppState>,
     force: Option<bool>,
@@ -551,7 +575,8 @@ fn main() {
             save_monitor_config,
             set_monitor_enabled,
             run_monitor_now,
-            send_test_notification
+            send_test_notification,
+            send_test_email
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tyson Slurm Viewer 失败");

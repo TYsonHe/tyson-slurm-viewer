@@ -29,6 +29,17 @@
     auto_refresh_seconds: 30,
     job_prefix: "",
   };
+  // 邮件提醒里“我的收件邮箱 / 关键词”按浏览器保存；SMTP 服务器配置是服务器全局的。
+  const EMAIL_LOCAL_KEYS = ["to", "keyword"];
+  const EMAIL_GLOBAL_KEYS = [
+    "enabled",
+    "smtp_host",
+    "smtp_port",
+    "smtp_security",
+    "smtp_user",
+    "smtp_password",
+    "from",
+  ];
 
   function loadLocalSettings() {
     try {
@@ -42,6 +53,12 @@
     const local = {};
     for (const key of LOCAL_SETTING_KEYS) {
       if (settings[key] !== undefined) local[key] = settings[key];
+    }
+    if (settings.email) {
+      local.email = {};
+      for (const key of EMAIL_LOCAL_KEYS) {
+        local.email[key] = settings.email[key] || "";
+      }
     }
     try {
       localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(local));
@@ -86,11 +103,19 @@
     if (cmd === "get_settings") {
       const base = await serverInvoke("get_settings");
       const local = loadLocalSettings();
+      const localEmail = local.email || {};
       // 服务器值作底，统一默认次之（新机器默认看 gpu4038+gpu4039），本机偏好最优先。
-      return { ...base, ...DEFAULT_LOCAL_SETTINGS, ...local };
+      return {
+        ...base,
+        ...DEFAULT_LOCAL_SETTINGS,
+        ...local,
+        email: { ...(base.email || {}), to: "", keyword: "", ...localEmail },
+      };
     }
     if (cmd === "save_settings") {
       const incoming = (args && args.settings) || {};
+      const previousEmail = (loadLocalSettings().email) || {};
+      const incomingEmail = incoming.email || {};
       saveLocalSettings(incoming);
       // 服务器只接收全局字段；UI 偏好不下发，避免一个人的设置覆盖其他人。
       const base = await serverInvoke("get_settings");
@@ -98,8 +123,52 @@
       for (const key of ["host", "user", "port", "identity", "cache_dir", "cache_keep", "cache_max_mb", "monitor"]) {
         if (incoming[key] !== undefined) serverSettings[key] = incoming[key];
       }
+      const serverEmail = { ...(base.email || {}) };
+      for (const key of EMAIL_GLOBAL_KEYS) {
+        if (incomingEmail[key] !== undefined) serverEmail[key] = incomingEmail[key];
+      }
+      serverEmail.has_password =
+        Boolean(incomingEmail.smtp_password) || Boolean(serverEmail.has_password);
+      serverSettings.email = serverEmail;
       await serverInvoke("save_settings", { settings: serverSettings });
-      return { ...serverSettings, ...DEFAULT_LOCAL_SETTINGS, ...loadLocalSettings() };
+      // 订阅同步：网页版由服务器按订阅发信（浏览器关闭也能收到）。
+      try {
+        const previousTo = (previousEmail.to || "").trim();
+        const previousKeyword = previousEmail.keyword || "";
+        const nextTo = (incomingEmail.to || "").trim();
+        const nextKeyword = incomingEmail.keyword || "";
+        if (previousTo && (previousTo !== nextTo || previousKeyword !== nextKeyword)) {
+          await serverInvoke("remove_email_subscription", {
+            email: previousTo,
+            keyword: previousKeyword,
+          });
+        }
+        if (incomingEmail.enabled && nextTo) {
+          await serverInvoke("save_email_subscription", {
+            email: nextTo,
+            keyword: nextKeyword,
+          });
+        } else if (nextTo) {
+          await serverInvoke("remove_email_subscription", {
+            email: nextTo,
+            keyword: nextKeyword,
+          });
+        }
+      } catch (_error) {
+        /* 订阅同步失败不阻塞设置保存，邮件状态里会显示错误 */
+      }
+      const mergedLocal = loadLocalSettings();
+      return {
+        ...serverSettings,
+        ...DEFAULT_LOCAL_SETTINGS,
+        ...mergedLocal,
+        email: {
+          ...(serverSettings.email || {}),
+          to: "",
+          keyword: "",
+          ...(mergedLocal.email || {}),
+        },
+      };
     }
     return serverInvoke(cmd, args);
   }

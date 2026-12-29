@@ -106,11 +106,7 @@
         </section>
 
         <aside class="detail-pane" id="detail-pane">
-          <div id="detail-empty" class="detail-empty">
-            <div class="detail-empty-icon">▤</div>
-            <strong>选择一个任务</strong>
-            <span>查看 Slurm 详情、输出日志和错误日志</span>
-          </div>
+          <div id="detail-empty" class="detail-empty"></div>
           <div id="detail-content" class="detail-content hidden">
             <div id="detail-header"></div>
             <div id="detail-meta" class="meta-grid"></div>
@@ -138,6 +134,7 @@
             <button class="settings-tab" data-settings-tab="scheduler">定时提醒</button>
             <button class="settings-tab" data-settings-tab="auto-refresh">自动刷新</button>
             <button class="settings-tab" data-settings-tab="cache">缓存</button>
+            <button class="settings-tab" data-settings-tab="email">邮件提醒</button>
             <button class="settings-tab" data-settings-tab="nodes">节点展示</button>
           </nav>
           <div class="settings-panels">
@@ -240,6 +237,51 @@
                 </div>
               </div>
               <p class="hint">留空 = 默认位置：桌面版为 <code>%APPDATA%\TysonSlurmViewer\cache</code>，网页版为服务器数据目录 <code>data/cache/</code>。修改保存后旧缓存会自动搬到新位置。每类最多 10 份（快照按 active / 24h / 7d 各算），默认上限 50 MB。</p>
+            </section>
+
+            <section class="settings-panel" data-settings-panel="email">
+              <h3>任务完成邮件提醒</h3>
+              <p class="panel-desc">
+                任务结束时发邮件通知。需要自己的发件邮箱和 SMTP 授权码：QQ 邮箱在“设置 → 账户 → POP3/IMAP/SMTP 服务”开启后生成授权码（163 同理），<strong>授权码不是邮箱登录密码</strong>。
+              </p>
+              <label class="settings-check">
+                <input type="checkbox" id="setting-email-enabled" />
+                <span>启用邮件提醒</span>
+              </label>
+              <div class="form-grid">
+                <label for="setting-email-host">SMTP 服务器</label>
+                <input id="setting-email-host" type="text" placeholder="smtp.qq.com" autocomplete="off" />
+                <label for="setting-email-port">端口 / 加密</label>
+                <div class="interval-row">
+                  <input id="setting-email-port" type="number" min="1" max="65535" step="1" />
+                  <select id="setting-email-security">
+                    <option value="ssl">SSL（465）</option>
+                    <option value="starttls">STARTTLS（587）</option>
+                    <option value="none">不加密（25，仅本地测试）</option>
+                  </select>
+                </div>
+                <label for="setting-email-user">发件账号</label>
+                <input id="setting-email-user" type="text" placeholder="you@qq.com" autocomplete="off" />
+                <label for="setting-email-password">SMTP 授权码</label>
+                <input id="setting-email-password" type="password" placeholder="授权码（不是登录密码）" autocomplete="new-password" />
+                <label for="setting-email-from">发件人地址</label>
+                <input id="setting-email-from" type="text" placeholder="留空 = 发件账号" autocomplete="off" />
+              </div>
+              <div class="email-account-box">
+                <h4>我的提醒</h4>
+                <div class="form-grid">
+                  <label for="setting-email-to">收件邮箱</label>
+                  <input id="setting-email-to" type="email" placeholder="you@example.com" autocomplete="off" />
+                  <label for="setting-email-keyword">任务名关键词</label>
+                  <input id="setting-email-keyword" type="text" placeholder="留空 = 全部任务；例如 tyson-rd" autocomplete="off" />
+                </div>
+                <div class="email-actions">
+                  <button type="button" class="btn" id="setting-email-test">发送测试邮件</button>
+                  <span id="setting-email-status" class="hint"></span>
+                </div>
+                <div id="setting-email-subscriptions" class="email-subscriptions"></div>
+                <p class="hint" id="setting-email-hint"></p>
+              </div>
             </section>
 
             <section class="settings-panel" data-settings-panel="nodes">

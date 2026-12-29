@@ -12,9 +12,23 @@ from websockets.sync.client import connect
 
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://10.60.150.74:18085/"
-JOB = sys.argv[2] if len(sys.argv) > 2 else "5246797_5"
+
+
+def pick_running_job():
+    """默认取当前第一个运行中的任务，避免写死的任务号过期后深链失效。"""
+    body = json.dumps({"cmd": "fetch_snapshot", "args": {"range": "active"}}).encode()
+    req = urllib.request.Request(BASE.rstrip("/") + "/api/invoke", data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = json.loads(r.read().decode())["data"]
+    jobs = data.get("jobs") or []
+    running = [job for job in jobs if job.get("state") == "RUNNING"] or jobs
+    return running[0]["id"] if running else ""
+
+
+JOB = sys.argv[2] if len(sys.argv) > 2 else pick_running_job()
 URL = f"{BASE}?range=7d&job={JOB}&state=running"
 PORT = 9346
+print("target job:", JOB)
 
 
 def wait_json(path, timeout=30):

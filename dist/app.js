@@ -40,6 +40,17 @@
     cache_dir: "",
     cache_keep: 10,
     cache_max_mb: 50,
+    email: {
+      enabled: false,
+      smtp_host: "smtp.qq.com",
+      smtp_port: 465,
+      smtp_user: "",
+      smtp_password: "",
+      from: "",
+      smtp_security: "ssl",
+      to: "",
+      keyword: "",
+    },
     monitor: {
       enabled: true,
       interval_minutes: 20,
@@ -55,6 +66,7 @@
     snapshot: { nodes: [], jobs: [], fetched_at: "" },
     snapshotHash: "",
     selectedId: null,
+    timelineSpan: 0,
     details: null,
     stdoutLog: null,
     stderrLog: null,
@@ -152,6 +164,19 @@
       settingCacheDirPick: $id("setting-cache-dir-pick"),
       settingCacheKeep: $id("setting-cache-keep"),
       settingCacheMaxMb: $id("setting-cache-max-mb"),
+      emailEnabled: $id("setting-email-enabled"),
+      emailHost: $id("setting-email-host"),
+      emailPort: $id("setting-email-port"),
+      emailSecurity: $id("setting-email-security"),
+      emailUser: $id("setting-email-user"),
+      emailPassword: $id("setting-email-password"),
+      emailFrom: $id("setting-email-from"),
+      emailTo: $id("setting-email-to"),
+      emailKeyword: $id("setting-email-keyword"),
+      emailTest: $id("setting-email-test"),
+      emailStatus: $id("setting-email-status"),
+      emailSubscriptions: $id("setting-email-subscriptions"),
+      emailHint: $id("setting-email-hint"),
       schedulerStatusCard: $id("scheduler-status-card"),
       schedulerInterval: $id("scheduler-interval"),
       schedulerRefresh: $id("scheduler-refresh"),
@@ -462,6 +487,11 @@
       loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
       titleRow.append(loading);
     }
+    const closeButton = make("button", "btn detail-close-btn", "× 返回时间轴");
+    closeButton.type = "button";
+    closeButton.dataset.action = "deselect-job";
+    closeButton.title = "取消选择，回到运行时间轴（Esc）";
+    titleRow.append(closeButton);
     els.detailHeader.append(titleRow);
 
     const stateRow = make("div", "detail-state-row");
@@ -701,6 +731,243 @@
     }
   }
 
+  // —— 空状态：运行时间轴 ——
+  const TIMELINE_SPANS = [
+    { value: 0, label: "自适应" },
+    { value: 6, label: "6 小时" },
+    { value: 12, label: "12 小时" },
+    { value: 24, label: "24 小时" },
+  ];
+
+  function parseTimeMs(text) {
+    const value = String(text || "").trim();
+    if (!value || ["N/A", "(null)", "Unknown", "None"].includes(value)) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  // Slurm 时限格式：[D-]HH:MM:SS 或 MM:SS → 毫秒；无法解析返回 null。
+  function parseLimitMs(text) {
+    const value = String(text || "").trim();
+    if (!value || /unlimited|infinite|n\/a/i.test(value)) return null;
+    const match = value.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+    if (!match) return null;
+    const days = Number(match[1] || 0);
+    const hours = Number(match[2] || 0);
+    const minutes = Number(match[3]);
+    const seconds = Number(match[4]);
+    return ((days * 24 + hours) * 60 + minutes) * 60 * 1000 + seconds * 1000;
+  }
+
+  function formatClock(ms) {
+    const date = new Date(ms);
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+
+  function formatDayClock(ms) {
+    const date = new Date(ms);
+    return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+
+  function timelineWindow(jobs, now, spanHours) {
+    if (spanHours > 0) {
+      const half = (spanHours * 3600 * 1000) / 2;
+      return { start: now - half, end: now + half };
+    }
+    // 自适应：以运行中任务的开始 → 现在为主体，未来只留少量提前量。
+    // 时限可能是 7 天，不能拿“开始 + 时限”去撑窗口，否则“现在”会被挤出画面。
+    let minStart = now;
+    let hasRunning = false;
+    for (const job of jobs) {
+      if (stateRank(job.state) !== 0) continue;
+      const start = parseTimeMs(job.start);
+      if (start === null || start > now) continue;
+      minStart = Math.min(minStart, start);
+      hasRunning = true;
+    }
+    if (!hasRunning) {
+      return { start: now - 3 * 3600 * 1000, end: now + 3 * 3600 * 1000 };
+    }
+    const pad = Math.max(15 * 60 * 1000, (now - minStart) * 0.05);
+    let start = minStart - pad;
+    let end = now + pad;
+    const maxSpan = 48 * 3600 * 1000;
+    if (end - start > maxSpan) {
+      start = now - 46 * 3600 * 1000;
+      end = now + 2 * 3600 * 1000;
+    }
+    return { start, end };
+  }
+
+  function timelineTickStep(spanMs) {
+    const steps = [15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880].map((minutes) => minutes * 60000);
+    for (const step of steps) {
+      if (spanMs / step <= 7) return step;
+    }
+    return steps[steps.length - 1];
+  }
+
+  function renderTimeline() {
+    clear(els.detailEmpty);
+    const jobs = filteredJobs();
+    const now = Date.now();
+    const spanHours = state.timelineSpan || 0;
+    const windowRange = timelineWindow(jobs, now, spanHours);
+    const start = windowRange.start;
+    const end = windowRange.end;
+    const span = Math.max(1, end - start);
+    const pct = (ms) => Math.max(0, Math.min(100, ((ms - start) / span) * 100));
+
+    const wrap = make("div", "timeline");
+    const head = make("div", "timeline-head");
+    const titleWrap = make("div", "timeline-title-wrap");
+    titleWrap.append(make("div", "timeline-title", "运行时间轴"));
+    titleWrap.append(
+      make(
+        "div",
+        "timeline-sub",
+        `现在 ${formatDayClock(now)} · 窗口 ${formatDayClock(start)} → ${formatDayClock(end)}`,
+      ),
+    );
+    head.append(titleWrap);
+    const controls = make("div", "timeline-controls");
+    for (const option of TIMELINE_SPANS) {
+      const button = make(
+        "button",
+        `timeline-span-btn${spanHours === option.value ? " active" : ""}`,
+        option.label,
+      );
+      button.type = "button";
+      button.dataset.timelineSpan = String(option.value);
+      controls.append(button);
+    }
+    head.append(controls);
+    wrap.append(head);
+
+    const axis = make("div", "timeline-axis");
+    axis.append(make("div", "timeline-axis-label", "运行中的任务"));
+    const axisTrack = make("div", "timeline-axis-track");
+    const step = timelineTickStep(span);
+    const firstTick = Math.ceil(start / step) * step;
+    for (let tick = firstTick; tick <= end; tick += step) {
+      const tickEl = make("div", "timeline-tick", formatClock(tick));
+      tickEl.style.left = `${pct(tick)}%`;
+      tickEl.title = formatDayClock(tick);
+      axisTrack.append(tickEl);
+    }
+    const nowLabel = make("div", "timeline-now-label", `现在 ${formatClock(now)}`);
+    nowLabel.style.left = `${pct(now)}%`;
+    axisTrack.append(nowLabel);
+    axis.append(axisTrack);
+    wrap.append(axis);
+
+    const running = [];
+    const pending = [];
+    for (const job of jobs) {
+      if (stateRank(job.state) === 1) {
+        pending.push(job);
+      } else if (stateRank(job.state) === 0) {
+        running.push(job);
+      }
+    }
+    running.sort((a, b) => {
+      const na = String(a.nodes || "").localeCompare(String(b.nodes || ""));
+      if (na !== 0) return na;
+      return (parseTimeMs(a.start) || 0) - (parseTimeMs(b.start) || 0);
+    });
+
+    const body = make("div", "timeline-body");
+    let drawn = 0;
+    for (const job of running) {
+      const startMs = parseTimeMs(job.start);
+      if (startMs === null) continue;
+      const limit = parseLimitMs(job.time_limit);
+      const planEnd = limit && startMs + limit > now ? startMs + limit : null;
+      const solidEnd = Math.min(now, end);
+      const solidStart = Math.max(startMs, start);
+      const row = make("div", "timeline-row");
+      const label = make("div", "timeline-row-label");
+      label.append(make("div", "timeline-row-name", job.name || job.id || "-"));
+      label.append(
+        make(
+          "div",
+          "timeline-row-meta",
+          `#${job.id || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU · 已用 ${job.elapsed || "-"}`,
+        ),
+      );
+      row.append(label);
+      const track = make("div", "timeline-track");
+      if (solidEnd > solidStart) {
+        const bar = make("button", `timeline-bar ${stateClass(job.state)}`);
+        bar.type = "button";
+        bar.dataset.jobId = job.id;
+        bar.style.left = `${pct(solidStart)}%`;
+        bar.style.width = `${Math.max(0.4, pct(solidEnd) - pct(solidStart))}%`;
+        bar.title = `${job.name || ""} #${job.id || ""}\n状态 ${job.state || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU\n开始 ${job.start || "-"} · 已用 ${job.elapsed || "-"}${job.time_limit ? " / 时限 " + job.time_limit : ""}`;
+        bar.append(make("span", "timeline-bar-text", job.name || job.id || "-"));
+        track.append(bar);
+      }
+      if (planEnd !== null) {
+        const planStart = Math.max(now, start);
+        const planStop = Math.min(planEnd, end);
+        if (planStop > planStart) {
+          const plan = make("div", "timeline-bar-plan");
+          plan.style.left = `${pct(planStart)}%`;
+          plan.style.width = `${Math.max(0.4, pct(planStop) - pct(planStart))}%`;
+          plan.title = `预计运行到 ${formatDayClock(planEnd)}（时限 ${job.time_limit}）`;
+          track.append(plan);
+        }
+      }
+      const nowLine = make("div", "timeline-now");
+      nowLine.style.left = `${pct(now)}%`;
+      track.append(nowLine);
+      row.append(track);
+      body.append(row);
+      drawn += 1;
+    }
+    wrap.append(body);
+
+    if (drawn === 0) {
+      wrap.append(
+        make(
+          "div",
+          "timeline-empty",
+          pending.length
+            ? "当前没有运行中的任务，下面这些任务正在排队。"
+            : "当前筛选条件下没有运行中的任务。",
+        ),
+      );
+    }
+
+    if (pending.length) {
+      const queue = make("div", "timeline-queue");
+      queue.append(make("div", "timeline-queue-title", `排队中 ${pending.length} 个`));
+      const chips = make("div", "timeline-chips");
+      for (const job of pending.slice(0, 20)) {
+        const chip = make("button", "timeline-chip");
+        chip.type = "button";
+        chip.dataset.jobId = job.id;
+        chip.title = `查看 ${job.name || ""} #${job.id || ""}`;
+        chip.append(
+          make("span", "timeline-chip-name", job.name || job.id || "-"),
+          make(
+            "span",
+            "timeline-chip-meta",
+            `#${job.id || "-"} · ${job.gpus || 0} GPU${job.reason ? " · " + job.reason : ""}`,
+          ),
+        );
+        chips.append(chip);
+      }
+      if (pending.length > 20) {
+        chips.append(make("span", "timeline-chip-more", `另有 ${pending.length - 20} 个…`));
+      }
+      queue.append(chips);
+      wrap.append(queue);
+    }
+
+    els.detailEmpty.append(wrap);
+  }
+
   function renderDetail() {
     const row =
       ((state.snapshot && state.snapshot.jobs) || []).find(
@@ -709,6 +976,7 @@
     if (!row) {
       els.detailContent.classList.add("hidden");
       els.detailEmpty.classList.remove("hidden");
+      renderTimeline();
       return;
     }
     els.detailEmpty.classList.add("hidden");
@@ -827,37 +1095,44 @@
 
   async function syncSelection({ forceDetails = false } = {}) {
     const rows = filteredJobs();
-    if (state.selectedId && rows.some((job) => job.id === state.selectedId)) {
-      if (forceDetails) {
-        await loadDetails(state.selectedId, { clear: false });
-      } else if (!state.details && !state.loadingDetail && !state.detailError) {
-        await loadDetails(state.selectedId, { clear: true });
+    // 不再自动选中第一行：未选择时右侧显示运行时间轴，只有点击任务或深链才进入详情。
+    if (state.selectedId) {
+      if (rows.some((job) => job.id === state.selectedId)) {
+        if (forceDetails) {
+          await loadDetails(state.selectedId, { clear: false });
+        } else if (!state.details && !state.loadingDetail && !state.detailError) {
+          await loadDetails(state.selectedId, { clear: true });
+        }
+        return;
       }
-      return;
+      // 选中的任务已不在当前结果里（结束或筛选变化）：回到空状态时间轴。
+      deselectJob();
     }
-    const next = rows[0] ? rows[0].id : null;
-    if (next) {
-      state.selectedId = next;
-      await loadDetails(next, { clear: true });
-    } else {
-      detailSeq += 1;
-      state.selectedId = null;
-      state.details = null;
-      state.stdoutLog = null;
-      state.stderrLog = null;
-      state.candidates = [];
-      state.logErrors = [];
-      state.resolvedStdoutPath = "";
-      state.resolvedStderrPath = "";
-      state.loadingDetail = false;
-      state.loadingLogs = false;
-      state.loadingCandidate = false;
-      state.logsLoaded = false;
-      state.logsFull = false;
-      state.detailError = "";
-      logSeq += 1;
-      renderAll();
-    }
+  }
+
+  function deselectJob() {
+    if (!state.selectedId && !state.details) return;
+    stopLogFollow();
+    detailSeq += 1;
+    logSeq += 1;
+    candidateSeq += 1;
+    state.selectedId = null;
+    state.details = null;
+    state.stdoutLog = null;
+    state.stderrLog = null;
+    state.candidates = [];
+    state.logErrors = [];
+    state.resolvedStdoutPath = "";
+    state.resolvedStderrPath = "";
+    state.loadingDetail = false;
+    state.loadingLogs = false;
+    state.loadingCandidate = false;
+    state.logsLoaded = false;
+    state.logsFull = false;
+    state.detailError = "";
+    state.logTab = "output";
+    renderAll();
+    writeUrlState();
   }
 
   async function loadDetails(jobId, { clear = true } = {}) {
@@ -1178,6 +1453,22 @@
     if (window.__TYSON_WEB__ && els.settingCacheDirPick) {
       els.settingCacheDirPick.classList.add("hidden");
     }
+    const email = settings.email || DEFAULT_SETTINGS.email;
+    els.emailEnabled.checked = Boolean(email.enabled);
+    els.emailHost.value = email.smtp_host || "";
+    els.emailPort.value = email.smtp_port || 465;
+    els.emailSecurity.value = email.smtp_security || "ssl";
+    els.emailUser.value = email.smtp_user || "";
+    els.emailPassword.value = email.smtp_password || "";
+    els.emailPassword.placeholder = email.has_password
+      ? "已设置（留空保持不变）"
+      : "授权码（不是登录密码）";
+    els.emailFrom.value = email.from || "";
+    els.emailTo.value = email.to || "";
+    els.emailKeyword.value = email.keyword || "";
+    els.emailHint.textContent = window.__TYSON_WEB__
+      ? "网页版：SMTP 配置为服务器共用；收件邮箱与关键词只保存在当前浏览器并自动注册订阅，任务结束时由服务器发信（浏览器关闭也能收到）。留空关键词 = 所有任务。填好后先“保存并应用”，再发测试邮件。"
+      : "桌面版：收件邮箱与关键词保存在本机设置，任务结束由“定时提醒”后台监控发信（默认每 20 分钟检查一次，可在“定时提醒”里调小；关闭窗口后在系统托盘继续运行）。填好后先“保存并应用”，再发测试邮件。";
     settingsSelectedNodes = new Set(settings.nodes || []);
     settingsNodeQuery = "";
     if (els.settingNodeSearch) els.settingNodeSearch.value = "";
@@ -1201,7 +1492,68 @@
       panel.classList.toggle("active", panel.dataset.settingsPanel === tab);
     });
     if (tab === "scheduler") refreshSchedulerStatus();
+    if (tab === "email") refreshEmailStatus();
     if (tab === "nodes" || tab === "scheduler") loadAvailableNodes();
+  }
+
+  function renderEmailSubscriptions(list) {
+    if (!els.emailSubscriptions) return;
+    if (!Array.isArray(list) || !list.length) {
+      els.emailSubscriptions.textContent = "还没有人订阅邮件提醒。";
+      return;
+    }
+    const parts = list.map(
+      (item) => `${item.email}（${item.keyword ? "关键词 " + item.keyword : "全部任务"}）`,
+    );
+    els.emailSubscriptions.textContent = `当前订阅：${parts.join("；")}`;
+  }
+
+  async function refreshEmailStatus() {
+    if (!invoke || !els.emailStatus) return;
+    try {
+      if (window.__TYSON_WEB__) {
+        const data = await invoke("get_email_subscriptions");
+        const status = (data && data.status) || {};
+        renderEmailSubscriptions((data && data.subscriptions) || []);
+        if (status.last_error) {
+          els.emailStatus.textContent = `最近邮件错误：${status.last_error}`;
+        } else if (status.last_sent_at) {
+          els.emailStatus.textContent = `最近发信：${status.last_sent_at}`;
+        } else {
+          els.emailStatus.textContent = status.enabled ? "尚未发送过邮件" : "邮件提醒未启用";
+        }
+      } else {
+        const status = await invoke("get_monitor_status");
+        if (els.emailSubscriptions) els.emailSubscriptions.textContent = "";
+        if (status.last_email_error) {
+          els.emailStatus.textContent = `最近邮件错误：${status.last_email_error}`;
+        } else if (status.last_email_at) {
+          els.emailStatus.textContent = `最近发信：${status.last_email_at}`;
+        } else {
+          els.emailStatus.textContent = "尚未发送过邮件";
+        }
+      }
+    } catch (error) {
+      els.emailStatus.textContent = `读取邮件状态失败：${errText(error)}`;
+    }
+  }
+
+  async function sendTestEmail() {
+    if (!invoke) return;
+    const to = els.emailTo.value.trim();
+    if (!to) {
+      showSettingsError("请先填写收件邮箱。");
+      return;
+    }
+    els.settingsError.classList.add("hidden");
+    els.emailStatus.textContent = "正在发送测试邮件…";
+    try {
+      await invoke("send_test_email", { email: to });
+      els.emailStatus.textContent = `测试邮件已发送到 ${to}，请查收（可能进垃圾箱）。`;
+    } catch (error) {
+      els.emailStatus.textContent = "";
+      showSettingsError(`测试邮件发送失败：${errText(error)}`);
+    }
   }
 
   function showSettingsError(message) {
@@ -1252,6 +1604,19 @@
     const cacheDir = els.settingCacheDir.value.trim();
     const cacheKeep = Number(els.settingCacheKeep.value) || 10;
     const cacheMaxMb = Number(els.settingCacheMaxMb.value) || 50;
+    const email = {
+      enabled: els.emailEnabled.checked,
+      smtp_host: els.emailHost.value.trim(),
+      smtp_port: Number(els.emailPort.value) || 465,
+      smtp_security: els.emailSecurity.value || "ssl",
+      smtp_user: els.emailUser.value.trim(),
+      smtp_password: els.emailPassword.value,
+      from: els.emailFrom.value.trim(),
+      to: els.emailTo.value.trim(),
+      keyword: els.emailKeyword.value.trim(),
+    };
+    const emailAddresses = email.to.split(/[,;\s]+/).filter(Boolean);
+    const emailLooksValid = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
     const monitorMinutes = Number(els.schedulerInterval.value);
     const monitorNodes = Array.from(schedulerSelectedNodes);
     const monitorPrefix = els.schedulerPrefix.value.trim();
@@ -1300,6 +1665,35 @@
       showSettingsError("定时监控节点格式异常。");
       return;
     }
+    if (emailAddresses.some((address) => !emailLooksValid(address))) {
+      showSettingsError("收件邮箱格式不正确。");
+      return;
+    }
+    if (email.enabled) {
+      if (!email.smtp_host) {
+        showSettingsError("请填写 SMTP 服务器（例如 smtp.qq.com）。");
+        return;
+      }
+      if (!Number.isInteger(email.smtp_port) || email.smtp_port < 1 || email.smtp_port > 65535) {
+        showSettingsError("SMTP 端口必须在 1 到 65535 之间。");
+        return;
+      }
+      if (!email.smtp_user) {
+        showSettingsError("请填写发件账号（发件邮箱地址）。");
+        return;
+      }
+      const hasSavedPassword = Boolean(
+        state.settings && state.settings.email && state.settings.email.has_password,
+      );
+      if (!email.smtp_password && !(window.__TYSON_WEB__ && hasSavedPassword)) {
+        showSettingsError("请填写 SMTP 授权码（不是邮箱登录密码）。");
+        return;
+      }
+      if (!emailAddresses.length) {
+        showSettingsError("启用邮件提醒前请填写收件邮箱。");
+        return;
+      }
+    }
 
     const oldMonitor =
       (state.settings && state.settings.monitor) || DEFAULT_SETTINGS.monitor;
@@ -1323,6 +1717,7 @@
       cache_dir: cacheDir,
       cache_keep: cacheKeep,
       cache_max_mb: cacheMaxMb,
+      email,
       monitor,
     };
     try {
@@ -1942,6 +2337,9 @@
     $id("settings-close").addEventListener("click", closeSettings);
     $id("settings-cancel").addEventListener("click", closeSettings);
     $id("settings-save").addEventListener("click", saveSettingsFromForm);
+    if (els.emailTest) {
+      els.emailTest.addEventListener("click", sendTestEmail);
+    }
     if (els.settingCacheDirPick) {
       els.settingCacheDirPick.addEventListener("click", async () => {
         if (!invoke || window.__TYSON_WEB__) return;
@@ -2027,6 +2425,23 @@
       renderDetail();
     });
     els.detailPane.addEventListener("click", async (event) => {
+      const deselectButton = event.target.closest("[data-action='deselect-job']");
+      if (deselectButton) {
+        deselectJob();
+        return;
+      }
+      const spanButton = event.target.closest("[data-timeline-span]");
+      if (spanButton) {
+        state.timelineSpan = Number(spanButton.dataset.timelineSpan) || 0;
+        renderTimeline();
+        return;
+      }
+      const timelineJob = event.target.closest(".timeline [data-job-id]");
+      if (timelineJob && timelineJob.dataset.jobId) {
+        await loadDetails(timelineJob.dataset.jobId, { clear: true });
+        writeUrlState();
+        return;
+      }
       const actionButton = event.target.closest("[data-action='refresh-logs']");
       if (actionButton) {
         await refreshLogs();
@@ -2076,6 +2491,13 @@
 
     window.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
+        const modalOpen =
+          !els.settingsModal.classList.contains("hidden") ||
+          !els.usageModal.classList.contains("hidden");
+        if (!modalOpen && state.selectedId) {
+          deselectJob();
+          return;
+        }
         closeSettings();
         closeUsage();
       } else if (event.key === "F5") {
@@ -2124,6 +2546,10 @@
         refreshSnapshot({ refreshDetails: false });
       }
     }, 1000);
+    // 空状态时间轴的“现在”线随时间推进，每 30 秒重绘一次。
+    setInterval(() => {
+      if (!state.selectedId) renderTimeline();
+    }, 30000);
   }
 
   function connectSnapshotStream() {

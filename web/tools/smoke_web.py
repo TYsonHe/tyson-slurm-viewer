@@ -12,7 +12,7 @@ from websockets.sync.client import connect
 
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://10.60.150.74:18085/"
-OUT = sys.argv[2] if len(sys.argv) > 2 else r"E:\个人学习\_slurm_web.png"
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(tempfile.gettempdir(), "_slurm_web.png")
 PORT = 9345
 
 
