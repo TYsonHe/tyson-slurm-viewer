@@ -654,6 +654,8 @@ mod tests {
             exit_code: "0:0".to_string(),
             work_dir: "/tmp/work".to_string(),
             submit_line: "sbatch a.sbatch".to_string(),
+            qos: String::new(),
+            account: String::new(),
             source: slurm::JobSource::History,
         }
     }

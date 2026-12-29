@@ -1,15 +1,18 @@
 //! 桌面版邮件提醒调度：与 Windows 通知（定时提醒）互相独立。
 //!
-//! 后台线程按“定时扫描”设置（间隔 / 每小时整点 / 每天 HH:MM）轮询：
-//! 读取活跃任务（squeue）→ 与上一轮基线比较，消失的任务去 24h 快照（sacct）确认终态 →
-//! 按关键词过滤 → 通过管理员/本机配置的发件邮箱（SMTP）发信。
+//! 后台线程按“定时扫描”设置（间隔 / 每小时整点 / 每天 HH:MM / 自定义 cron）轮询：
+//! 读取活跃任务（squeue）→ 与上一轮基线比较：
+//! - 新出现/开始运行的任务 → 任务开始提醒（可选）
+//! - 消失的任务去 24h 快照（sacct）确认终态 → 成功/失败分开提醒
+//! 过滤条件：任务名关键词 + 节点列表；提醒渠道：邮件（SMTP）+ 群机器人（企业微信/钉钉/飞书）。
 
-use crate::config::{next_scan_at, Settings};
+use crate::config::{next_scan_at, EmailSettings, Settings};
 use crate::email;
 use crate::slurm::{self, HistoryRange, JobRow};
+use crate::webhook;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
@@ -87,20 +90,58 @@ fn save_state(path: &std::path::Path, notified: &[String], status: &EmailRuntime
     }
 }
 
-/// 一次扫描的纯逻辑：找出“上一轮活跃、本轮消失、24h 快照里为终态、命中关键词且未通知过”的任务。
+/// 邮件或群机器人任一可用即视为提醒可用。
+fn delivery_active(email_settings: &EmailSettings) -> bool {
+    let email_ready = email_settings.enabled
+        && email::smtp_ready(email_settings)
+        && !email::parse_recipients(&email_settings.to).is_empty();
+    let webhook_ready = email_settings.webhook_enabled
+        && webhook::valid_kind(email_settings.webhook_kind.trim())
+        && !email_settings.webhook_url.trim().is_empty();
+    email_ready || webhook_ready
+}
+
+/// 上一轮活跃、本轮新开始运行的任务（新出现为 RUNNING，或由 PENDING 变为 RUNNING）。
+pub fn plan_started(previous_active: &[JobRow], active: &[JobRow], email: &EmailSettings) -> Vec<JobRow> {
+    if previous_active.is_empty() {
+        return Vec::new();
+    }
+    let previous_states: HashMap<&str, String> = previous_active
+        .iter()
+        .map(|job| (job.id.as_str(), slurm::base_state(&job.state)))
+        .collect();
+    active
+        .iter()
+        .filter(|job| {
+            if slurm::state_rank(&job.state) != 0 {
+                return false;
+            }
+            let was_running = previous_states
+                .get(job.id.as_str())
+                .map(|state| slurm::state_rank(state) == 0)
+                .unwrap_or(false);
+            if was_running {
+                return false;
+            }
+            email.matches_job_row(&job.name, &job.nodes)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 一次扫描的结束任务：上一轮活跃、本轮消失、24h 快照里为终态、命中关键词/节点/事件开关且未通知过。
 /// 返回 (通知去重键, 任务行)。
 pub fn plan_scan(
     previous_active: &[JobRow],
     active: &[JobRow],
     recent: &[JobRow],
-    keyword: &str,
+    email_settings: &EmailSettings,
     notified: &[String],
 ) -> Vec<(String, JobRow)> {
     if previous_active.is_empty() {
         return Vec::new();
     }
     let active_ids: HashSet<&str> = active.iter().map(|job| job.id.as_str()).collect();
-    let keyword = keyword.trim().to_lowercase();
     let mut planned = Vec::new();
     for job in previous_active {
         if active_ids.contains(job.id.as_str()) {
@@ -112,7 +153,14 @@ pub fn plan_scan(
         else {
             continue;
         };
-        if !keyword.is_empty() && !row.name.to_lowercase().contains(&keyword) {
+        if !email_settings.matches_job_row(&row.name, &row.nodes) {
+            continue;
+        }
+        let completed = slurm::base_state(&row.state) == "COMPLETED";
+        if completed && !email_settings.notify_success {
+            continue;
+        }
+        if !completed && !email_settings.notify_failure {
             continue;
         }
         let key = format!(
@@ -121,12 +169,96 @@ pub fn plan_scan(
             row.end,
             slurm::base_state(&row.state)
         );
-        if notified.contains(&key) || planned.iter().any(|(existing, _): &(String, JobRow)| existing == &key) {
+        if notified.contains(&key)
+            || planned
+                .iter()
+                .any(|(existing, _): &(String, JobRow)| existing == &key)
+        {
             continue;
         }
         planned.push((key, row.clone()));
     }
     planned
+}
+
+fn webhook_message(kind: &str, jobs: &[email::FinishedJobInfo]) -> (String, Vec<String>) {
+    if kind == "started" {
+        let title = format!("Tyson Slurm：任务开始（{} 个）", jobs.len());
+        let lines = jobs
+            .iter()
+            .map(|job| {
+                format!(
+                    "· {} (#{}) — {} · 节点 {} · {} GPU",
+                    job.job_name, job.job_id, job.state, job.nodes, job.gpus
+                )
+            })
+            .collect();
+        (title, lines)
+    } else {
+        let failed = jobs.iter().filter(|job| job.state != "COMPLETED").count();
+        let title = if failed == 0 {
+            format!("Tyson Slurm：任务完成（{} 个）", jobs.len())
+        } else if failed == jobs.len() {
+            format!("Tyson Slurm：任务结束（{} 个，均未成功）", jobs.len())
+        } else {
+            format!("Tyson Slurm：任务结束（{} 个，{} 个未成功）", jobs.len(), failed)
+        };
+        let lines = jobs
+            .iter()
+            .map(|job| {
+                format!(
+                    "· {} (#{}) — {} · 节点 {} · exit {} · 用时 {}",
+                    job.job_name, job.job_id, job.state, job.nodes, job.exit_code, job.elapsed
+                )
+            })
+            .collect();
+        (title, lines)
+    }
+}
+
+/// 按配置投递：邮件（SMTP）+ 群机器人（webhook），任一失败返回错误（两者都会尝试）。
+fn deliver(
+    email_settings: &EmailSettings,
+    kind: &str,
+    jobs: &[email::FinishedJobInfo],
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let email_ready = email_settings.enabled
+        && email::smtp_ready(email_settings)
+        && !email::parse_recipients(&email_settings.to).is_empty();
+    if email_ready {
+        let to = email::parse_recipients(&email_settings.to);
+        let result = if kind == "started" {
+            email::send_started_jobs(email_settings, &to, jobs)
+        } else {
+            email::send_finished_jobs(email_settings, &to, jobs)
+        };
+        if let Err(error) = result {
+            errors.push(format!("邮件发送失败：{error}"));
+        }
+    }
+    let webhook_ready = email_settings.webhook_enabled
+        && webhook::valid_kind(email_settings.webhook_kind.trim())
+        && !email_settings.webhook_url.trim().is_empty();
+    if webhook_ready {
+        let (title, lines) = webhook_message(kind, jobs);
+        if let Err(error) = webhook::send_webhook(
+            email_settings.webhook_kind.trim(),
+            email_settings.webhook_url.trim(),
+            &title,
+            &lines,
+        ) {
+            errors.push(format!("群机器人发送失败：{error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
 }
 
 impl EmailService {
@@ -172,11 +304,8 @@ fn worker_loop(
             .lock()
             .map(|s| s.email.clone())
             .unwrap_or_default();
-        let active = email_settings.enabled
-            && email::smtp_ready(&email_settings)
-            && !email::parse_recipients(&email_settings.to).is_empty();
-        if !active {
-            // 关闭邮件提醒：清空基线，重新开启时只建立新基线，不补发历史。
+        if !delivery_active(&email_settings) {
+            // 关闭提醒：清空基线，重新开启时只建立新基线，不补发历史。
             baseline.clear();
             next_due = None;
             if let Ok(mut guard) = status.lock() {
@@ -296,13 +425,41 @@ fn scan_with<F>(
     }
     let previous = std::mem::take(baseline);
     let mut next_baseline = active.clone();
-    let mut sent_infos: Option<Vec<email::FinishedJobInfo>> = None;
     if previous.is_empty() {
         // 首次扫描只建立基线，不补发历史
         if let Ok(mut guard) = status.lock() {
             guard.last_result = "baseline".to_string();
         }
     } else {
+        // 1) 任务开始提醒
+        if email_settings.notify_start {
+            let started = plan_started(&previous, &active, &email_settings);
+            if !started.is_empty() {
+                let infos: Vec<email::FinishedJobInfo> = started
+                    .iter()
+                    .map(email::FinishedJobInfo::from_row)
+                    .collect();
+                match deliver(&email_settings, "started", &infos) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = status.lock() {
+                            guard.last_sent_at = Some(
+                                Local::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            );
+                            guard.last_result = "notified".to_string();
+                        }
+                    }
+                    Err(error) => {
+                        if let Ok(mut guard) = status.lock() {
+                            guard.last_error = Some(error);
+                            guard.last_result = "error".to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 结束任务提醒
         let active_ids: HashSet<&str> = active.iter().map(|job| job.id.as_str()).collect();
         let vanished: Vec<&JobRow> = previous
             .iter()
@@ -321,14 +478,13 @@ fn scan_with<F>(
                     return;
                 }
             };
-            let planned = plan_scan(&previous, &active, &recent, &email_settings.keyword, notified);
+            let planned = plan_scan(&previous, &active, &recent, &email_settings, notified);
             if !planned.is_empty() {
                 let infos: Vec<email::FinishedJobInfo> = planned
                     .iter()
                     .map(|(_, job)| email::FinishedJobInfo::from_row(job))
                     .collect();
-                let recipients = email::parse_recipients(&email_settings.to);
-                match email::send_finished_jobs(&email_settings, &recipients, &infos) {
+                match deliver(&email_settings, "finished", &infos) {
                     Ok(()) => {
                         for (key, _) in &planned {
                             notified.push(key.clone());
@@ -337,7 +493,6 @@ fn scan_with<F>(
                             let drop_count = notified.len() - 300;
                             notified.drain(0..drop_count);
                         }
-                        sent_infos = Some(infos);
                         if let Ok(mut guard) = status.lock() {
                             guard.last_sent_at = Some(
                                 Local::now()
@@ -345,12 +500,12 @@ fn scan_with<F>(
                             );
                             guard.last_error = None;
                             guard.last_result = "notified".to_string();
-                            guard.last_finished = sent_infos.clone().unwrap_or_default();
+                            guard.last_finished = infos;
                         }
                     }
                     Err(error) => {
                         if let Ok(mut guard) = status.lock() {
-                            guard.last_error = Some(format!("邮件发送失败：{error}"));
+                            guard.last_error = Some(error);
                             guard.last_result = "error".to_string();
                         }
                         // 发送失败：保留旧基线 + 新活跃任务，下次扫描重试这些结束任务
@@ -397,6 +552,8 @@ mod tests {
             exit_code: "0:0".to_string(),
             work_dir: String::new(),
             submit_line: String::new(),
+            qos: String::new(),
+            account: String::new(),
             source: JobSource::History,
         }
     }
@@ -414,18 +571,63 @@ mod tests {
             job("102", "lyb-c", "FAILED", "2026-12-29T09:01:00"),
             job("101", "tyson-b", "RUNNING", ""),
         ];
-        let planned = plan_scan(&previous, &active, &recent, "", &[]);
+        let email = EmailSettings::default();
+        let planned = plan_scan(&previous, &active, &recent, &email, &[]);
         let ids: Vec<&str> = planned.iter().map(|(_, job)| job.id.as_str()).collect();
         assert_eq!(ids, vec!["100", "102"]);
         // 关键词过滤
-        let planned = plan_scan(&previous, &active, &recent, "tyson", &[]);
+        let mut keyworded = EmailSettings::default();
+        keyworded.keyword = "tyson".to_string();
+        let planned = plan_scan(&previous, &active, &recent, &keyworded, &[]);
         let ids: Vec<&str> = planned.iter().map(|(_, job)| job.id.as_str()).collect();
         assert_eq!(ids, vec!["100"]);
         // 已通知去重
         let notified = vec![planned[0].0.clone()];
-        assert!(plan_scan(&previous, &active, &recent, "tyson", &notified).is_empty());
+        assert!(plan_scan(&previous, &active, &recent, &keyworded, &notified).is_empty());
         // 首次扫描（无基线）不通知
-        assert!(plan_scan(&[], &active, &recent, "", &[]).is_empty());
+        assert!(plan_scan(&[], &active, &recent, &email, &[]).is_empty());
+        // 节点过滤：不匹配的节点不提醒
+        let mut nodes = EmailSettings::default();
+        nodes.nodes = "gpu4038".to_string();
+        assert!(plan_scan(&previous, &active, &recent, &nodes, &[]).is_empty());
+        // 只提醒成功：FAILED/CANCELLED 被过滤
+        let mut success_only = EmailSettings::default();
+        success_only.notify_failure = false;
+        let planned = plan_scan(&previous, &active, &recent, &success_only, &[]);
+        let ids: Vec<&str> = planned.iter().map(|(_, job)| job.id.as_str()).collect();
+        assert_eq!(ids, vec!["100"]);
+        // 只提醒失败：COMPLETED 被过滤
+        let mut failure_only = EmailSettings::default();
+        failure_only.notify_success = false;
+        let planned = plan_scan(&previous, &active, &recent, &failure_only, &[]);
+        let ids: Vec<&str> = planned.iter().map(|(_, job)| job.id.as_str()).collect();
+        assert_eq!(ids, vec!["102"]);
+    }
+
+    #[test]
+    fn plan_started_detects_new_and_pending_to_running() {
+        let previous = vec![
+            job("100", "tyson-a", "RUNNING", ""),
+            job("101", "tyson-b", "PENDING", ""),
+        ];
+        let active = vec![
+            job("100", "tyson-a", "RUNNING", ""),
+            job("101", "tyson-b", "RUNNING", ""),
+            job("102", "lyb-new", "RUNNING", ""),
+            job("103", "tyson-c", "PENDING", ""),
+        ];
+        let email = EmailSettings::default();
+        let started = plan_started(&previous, &active, &email);
+        let ids: Vec<&str> = started.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, vec!["101", "102"]);
+        // 关键词过滤
+        let mut keyworded = EmailSettings::default();
+        keyworded.keyword = "tyson".to_string();
+        let started = plan_started(&previous, &active, &keyworded);
+        let ids: Vec<&str> = started.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, vec!["101"]);
+        // 首次扫描不报开始
+        assert!(plan_started(&[], &active, &email).is_empty());
     }
 
     fn smtp_sink() -> (u16, Arc<Mutex<String>>) {

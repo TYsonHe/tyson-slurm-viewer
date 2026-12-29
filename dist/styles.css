@@ -2136,3 +2136,298 @@ button {
 .email-admin-box .form-grid {
   margin-top: 10px;
 }
+
+
+/* —— 节点内存/负载 —— */
+.node-mem-row {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.node-mem-row strong {
+  color: #d5e3f5;
+}
+
+.progress-mem {
+  margin-top: 3px;
+}
+
+.progress-mem-bar {
+  background: linear-gradient(90deg, #a78bfa, #60a5fa);
+}
+
+/* —— 排队中任务面板 —— */
+.pending-panel {
+  margin-bottom: 10px;
+  padding: 8px 10px 9px;
+  border: 1px solid rgba(250, 196, 92, 0.28);
+  border-radius: 10px;
+  background: rgba(148, 108, 38, 0.08);
+}
+
+.pending-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.pending-title {
+  color: #fac45c;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.pending-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.pending-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 7px;
+  background: #131d2c;
+  color: #cfe0f3;
+  text-align: left;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.pending-item:hover {
+  border-color: #3b5a80;
+}
+
+.pending-line1 {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pending-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-id {
+  color: var(--muted);
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 10.5px;
+}
+
+.pending-line2 {
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-more {
+  color: var(--muted);
+  font-size: 10.5px;
+  padding: 2px 4px;
+}
+
+/* —— 日志搜索 / 下载 / 复制 —— */
+.log-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.log-search-input {
+  width: 120px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #101a28;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.log-search-count {
+  color: var(--muted);
+  font-size: 10.5px;
+  min-width: 30px;
+}
+
+.btn-mini {
+  padding: 2px 6px;
+  font-size: 10.5px;
+}
+
+.log-mark {
+  background: rgba(250, 196, 92, 0.35);
+  color: #ffe8b0;
+  border-radius: 2px;
+}
+
+.log-mark.current {
+  background: #fac45c;
+  color: #1a1300;
+}
+
+.detail-copy-btn {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* —— 任务统计弹窗 —— */
+.stats-modal-card {
+  width: min(780px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+}
+
+.stats-result {
+  margin-top: 12px;
+  overflow: auto;
+  max-height: 60vh;
+}
+
+.stats-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.stats-card {
+  padding: 9px 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.stats-card-label {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.stats-card-value {
+  color: #eaf5ff;
+  font-size: 18px;
+  font-weight: 700;
+  margin: 2px 0;
+}
+
+.stats-card-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.stats-section {
+  margin-top: 12px;
+}
+
+.stats-section-title {
+  color: #c8d8ec;
+  font-size: 12.5px;
+  font-weight: 650;
+  margin-bottom: 6px;
+}
+
+.stats-fail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stats-fail-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 11.5px;
+}
+
+.stats-fail-label {
+  color: #ffb4b4;
+  overflow-wrap: anywhere;
+}
+
+.stats-fail-count {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.stats-day-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.stats-day-date {
+  width: 44px;
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+}
+
+.stats-day-track {
+  position: relative;
+  flex: 1;
+  height: 20px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+
+.stats-day-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.35), rgba(96, 165, 250, 0.55));
+}
+
+.stats-day-meta {
+  position: relative;
+  z-index: 1;
+  display: block;
+  padding: 0 7px;
+  line-height: 20px;
+  font-size: 10.5px;
+  color: #d5e3f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* —— 邮件提醒事件 / 群机器人 —— */
+.email-events {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 8px 0 2px;
+}
+
+.email-events-label {
+  color: #c8d8ec;
+  font-size: 12px;
+  font-weight: 600;
+}

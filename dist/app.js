@@ -135,6 +135,11 @@
   let emailScanStatus = "";
   let emailServerStatusText = "";
   let emailStatusData = null;
+  let logSearch = "";
+  let logSearchIndex = 0;
+  let logSearchCount = 0;
+  let logSearchTimer = 0;
+  let statsLoading = false;
   let usageResult = null;
   let usageLoading = false;
   let usageError = "";
@@ -208,6 +213,23 @@
       emailAdminTitle: $id("setting-email-admin-title"),
       emailAdminHint: $id("setting-email-admin-hint"),
       emailHint: $id("setting-email-hint"),
+      emailNodes: $id("setting-email-nodes"),
+      emailNotifyStart: $id("setting-email-notify-start"),
+      emailNotifySuccess: $id("setting-email-notify-success"),
+      emailNotifyFailure: $id("setting-email-notify-failure"),
+      webhookKind: $id("setting-webhook-kind"),
+      webhookUrl: $id("setting-webhook-url"),
+      webhookTest: $id("setting-webhook-test"),
+      webhookStatus: $id("setting-webhook-status"),
+      pendingPanel: $id("pending-panel"),
+      statsBtn: $id("stats-btn"),
+      statsModal: $id("stats-modal"),
+      statsClose: $id("stats-close"),
+      statsDays: $id("stats-days"),
+      statsRun: $id("stats-run"),
+      statsLoading: $id("stats-loading"),
+      statsError: $id("stats-error"),
+      statsResult: $id("stats-result"),
       schedulerStatusCard: $id("scheduler-status-card"),
       schedulerInterval: $id("scheduler-interval"),
       schedulerRefresh: $id("scheduler-refresh"),
@@ -412,6 +434,14 @@
         make("strong", "", `${node.cpu_alloc || 0}/${node.cpu_total || 0}`),
       );
       metrics.append(gpu, cpu);
+      if (node.cpu_load !== undefined && node.cpu_load !== null) {
+        const load = make("span");
+        load.append(
+          document.createTextNode("负载 "),
+          make("strong", "", Number(node.cpu_load).toFixed(1)),
+        );
+        metrics.append(load);
+      }
       card.append(metrics);
 
       const progress = make("div", "progress");
@@ -421,6 +451,25 @@
       progress.append(bar);
       card.append(progress);
 
+      // 内存使用（AllocMem / RealMemory，单位 MB）
+      if (node.mem_total) {
+        const used = Number(node.mem_alloc) || 0;
+        const total = Number(node.mem_total) || 0;
+        const memPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+        const memRow = make("div", "node-mem-row");
+        memRow.append(
+          document.createTextNode("内存 "),
+          make("strong", "", `${Math.round(used / 1024)} / ${Math.round(total / 1024)} GB`),
+          document.createTextNode(`（${memPct.toFixed(0)}%）`),
+        );
+        card.append(memRow);
+        const memProgress = make("div", "progress progress-mem");
+        const memBar = make("div", "progress-bar progress-mem-bar");
+        memBar.style.width = `${memPct}%`;
+        memProgress.append(memBar);
+        card.append(memProgress);
+      }
+
       if (
         node.reason &&
         !["none", "(null)"].includes(String(node.reason).toLowerCase())
@@ -429,6 +478,53 @@
       }
       els.nodeCards.append(card);
     }
+  }
+
+  // 排队中任务面板：原因、优先级、QOS、账号、预计开始（squeue --start）
+  function renderPendingPanel() {
+    if (!els.pendingPanel) return;
+    const pending = filteredJobs().filter((job) => stateRank(job.state) === 1);
+    clear(els.pendingPanel);
+    if (!pending.length) {
+      els.pendingPanel.classList.add("hidden");
+      return;
+    }
+    els.pendingPanel.classList.remove("hidden");
+    const head = make("div", "pending-head");
+    head.append(
+      make("span", "pending-title", `排队中 ${pending.length} 个`),
+      make("span", "pending-hint", "点击查看详情"),
+    );
+    els.pendingPanel.append(head);
+    const list = make("div", "pending-list");
+    for (const job of pending.slice(0, 12)) {
+      const item = make("button", "pending-item");
+      item.type = "button";
+      item.dataset.jobId = job.id;
+      item.title = `${job.name || ""} #${job.id || ""}`;
+      const line1 = make("div", "pending-line1");
+      line1.append(
+        make("span", "pending-name", job.name || job.id || "-"),
+        make("span", "pending-id", `#${job.id || "-"}`),
+      );
+      const parts = [];
+      if (job.priority) parts.push(`优先级 ${job.priority}`);
+      if (job.qos) parts.push(`QOS ${job.qos}`);
+      if (job.account) parts.push(`账号 ${job.account}`);
+      if (job.reason && !["none", "(null)"].includes(String(job.reason).toLowerCase())) {
+        parts.push(`原因 ${job.reason}`);
+      }
+      if (job.start && !["N/A", "Unknown", ""].includes(String(job.start))) {
+        parts.push(`预计开始 ${String(job.start).replace("T", " ").slice(5, 16)}`);
+      }
+      const line2 = make("div", "pending-line2", parts.join(" · "));
+      item.append(line1, line2);
+      list.append(item);
+    }
+    if (pending.length > 12) {
+      list.append(make("div", "pending-more", `另有 ${pending.length - 12} 个…`));
+    }
+    els.pendingPanel.append(list);
   }
 
   function renderJobsTable() {
@@ -518,6 +614,16 @@
       loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
       titleRow.append(loading);
     }
+    const copyScancel = make("button", "btn detail-copy-btn", "复制 scancel");
+    copyScancel.type = "button";
+    copyScancel.dataset.action = "copy-scancel";
+    copyScancel.title = `复制 scancel ${row.id || ""} 命令（不会执行）`;
+    titleRow.append(copyScancel);
+    const copyScontrol = make("button", "btn detail-copy-btn", "复制 scontrol");
+    copyScontrol.type = "button";
+    copyScontrol.dataset.action = "copy-scontrol";
+    copyScontrol.title = `复制 scontrol show job ${row.id || ""} 命令`;
+    titleRow.append(copyScontrol);
     const closeButton = make("button", "btn detail-close-btn", "× 返回时间轴");
     closeButton.type = "button";
     closeButton.dataset.action = "deselect-job";
@@ -677,6 +783,47 @@
       loading.append(make("span", "spinner"), document.createTextNode("读取中…"));
       toolbar.append(loading);
     }
+    // 日志搜索 / 下载 / 复制路径
+    const searchWrap = make("div", "log-search");
+    const searchInput = make("input", "log-search-input");
+    searchInput.type = "search";
+    searchInput.placeholder = "搜索日志…";
+    searchInput.value = logSearch;
+    const countEl = make("span", "log-search-count", "");
+    const prevBtn = make("button", "btn btn-mini", "↑");
+    prevBtn.title = "上一个匹配";
+    const nextBtn = make("button", "btn btn-mini", "↓");
+    nextBtn.title = "下一个匹配";
+    const clearSearch = make("button", "btn btn-mini", "清除");
+    searchInput.addEventListener("input", () => {
+      logSearch = searchInput.value;
+      logSearchIndex = 0;
+      clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(() => refreshLogHighlight(), 180);
+    });
+    searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        stepLogSearch(event.shiftKey ? -1 : 1);
+      }
+    });
+    prevBtn.addEventListener("click", () => stepLogSearch(-1));
+    nextBtn.addEventListener("click", () => stepLogSearch(1));
+    clearSearch.addEventListener("click", () => {
+      logSearch = "";
+      logSearchIndex = 0;
+      renderLogSection(row);
+    });
+    searchWrap.append(searchInput, countEl, prevBtn, nextBtn, clearSearch);
+    toolbar.append(searchWrap);
+    if (path) {
+      const downloadBtn = make("button", "btn", "下载日志");
+      downloadBtn.dataset.action = "download-log";
+      toolbar.append(downloadBtn);
+      const copyPathBtn = make("button", "btn", "复制路径");
+      copyPathBtn.dataset.action = "copy-log-path";
+      toolbar.append(copyPathBtn);
+    }
     els.logSection.append(toolbar);
 
     if (!state.logsLoaded) {
@@ -717,10 +864,16 @@
           make("div", "log-note", "预览：仅显示最后 20 行，点「加载完整日志」读取更多。"),
         );
       }
-      const pre = make("pre", "log-content", String(text).trim() === "" ? "(日志为空)" : text);
+      const raw = String(text).trim() === "" ? "(日志为空)" : String(text);
+      const pre = make("pre", "log-content");
+      pre.dataset.raw = raw;
       els.logSection.append(pre);
+      fillLogPre(pre, raw);
+      updateLogSearchCount();
       requestAnimationFrame(() => {
-        pre.scrollTop = pre.scrollHeight;
+        const mark = pre.querySelector("mark.log-mark.current");
+        if (mark) mark.scrollIntoView({ block: "center" });
+        else pre.scrollTop = pre.scrollHeight;
       });
     };
 
@@ -1053,6 +1206,251 @@
     els.detailEmpty.append(wrap);
   }
 
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_error) {
+      /* 回退到 execCommand */
+    }
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  async function downloadCurrentLog() {
+    const isErrorTab = state.logTab === "error";
+    const text = isErrorTab ? state.stderrLog : state.stdoutLog;
+    if (text === null || text === undefined) {
+      toast("没有可下载的日志");
+      return;
+    }
+    const logPath = isErrorTab
+      ? state.resolvedStderrPath || (state.details && state.details.stderr_path) || ""
+      : state.resolvedStdoutPath || (state.details && state.details.stdout_path) || "";
+    const name = logPath ? fileName(logPath) : `job-${state.selectedId || "log"}.log`;
+    if (!window.__TYSON_WEB__ && invoke) {
+      // 桌面版：系统“另存为”对话框
+      try {
+        const saved = await invoke("save_log_file", { fileName: name, content: String(text) });
+        if (saved) toast(`已保存：${saved}`);
+      } catch (error) {
+        toast(`保存失败：${errText(error)}`);
+      }
+      return;
+    }
+    try {
+      const blob = new Blob([String(text)], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name || "log.txt";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast(`已开始下载 ${name}`);
+    } catch (error) {
+      toast(`下载失败：${errText(error)}`);
+    }
+  }
+
+  function fillLogPre(pre, raw) {
+    const query = String(logSearch || "").trim();
+    clear(pre);
+    logSearchCount = 0;
+    if (!query) {
+      pre.textContent = raw;
+      return;
+    }
+    const lowerRaw = raw.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+    let cursor = 0;
+    let count = 0;
+    while (cursor <= raw.length) {
+      const found = lowerRaw.indexOf(lowerQuery, cursor);
+      if (found === -1) break;
+      if (found > cursor) pre.append(document.createTextNode(raw.slice(cursor, found)));
+      const mark = make("mark", "log-mark", raw.slice(found, found + query.length));
+      if (count === logSearchIndex) mark.classList.add("current");
+      pre.append(mark);
+      count += 1;
+      cursor = found + query.length;
+    }
+    if (cursor < raw.length) pre.append(document.createTextNode(raw.slice(cursor)));
+    logSearchCount = count;
+  }
+
+  function updateLogSearchCount() {
+    const countEl = els.logSection.querySelector(".log-search-count");
+    if (!countEl) return;
+    if (!String(logSearch || "").trim()) {
+      countEl.textContent = "";
+      return;
+    }
+    const total = logSearchCount || 0;
+    const current = total ? Math.min(logSearchIndex, total - 1) + 1 : 0;
+    countEl.textContent = `${current}/${total}`;
+  }
+
+  function refreshLogHighlight() {
+    const pre = els.logSection.querySelector("pre.log-content");
+    if (!pre || pre.dataset.raw === undefined) {
+      updateLogSearchCount();
+      return;
+    }
+    fillLogPre(pre, pre.dataset.raw);
+    updateLogSearchCount();
+    const mark = pre.querySelector("mark.log-mark.current");
+    if (mark) mark.scrollIntoView({ block: "center" });
+  }
+
+  function stepLogSearch(direction) {
+    const total = logSearchCount || 0;
+    if (!total) return;
+    logSearchIndex = (logSearchIndex + direction + total) % total;
+    refreshLogHighlight();
+  }
+
+  // —— 任务统计（成功率 / 用时 / 排队等待 / 失败原因 / 按日趋势） ——
+  function formatDuration(secs) {
+    const total = Math.max(0, Math.round(Number(secs) || 0));
+    if (total < 60) return `${total} 秒`;
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+    return `${minutes} 分 ${seconds} 秒`;
+  }
+
+  function renderStats(stats) {
+    clear(els.statsResult);
+    if (!stats) {
+      els.statsResult.append(make("div", "usage-empty", "暂无统计数据。"));
+      return;
+    }
+    const cards = make("div", "stats-cards");
+    const card = (label, value, hint) => {
+      const box = make("div", "stats-card");
+      box.append(
+        make("div", "stats-card-label", label),
+        make("div", "stats-card-value", value),
+      );
+      if (hint) box.append(make("div", "stats-card-hint", hint));
+      cards.append(box);
+    };
+    card(
+      "任务总数",
+      String(stats.total || 0),
+      `成功 ${stats.completed || 0} · 未成功 ${stats.failed || 0} · 运行 ${stats.running || 0} · 排队 ${stats.pending || 0}`,
+    );
+    card(
+      "成功率",
+      `${((Number(stats.success_rate) || 0) * 100).toFixed(1)}%`,
+      "成功 / (成功 + 未成功)",
+    );
+    card(
+      "平均用时",
+      formatDuration(stats.avg_elapsed_secs),
+      `最长 ${formatDuration(stats.max_elapsed_secs)}`,
+    );
+    card(
+      "平均排队等待",
+      formatDuration(stats.avg_wait_secs),
+      `最长 ${formatDuration(stats.max_wait_secs)}（Eligible→Start）`,
+    );
+    card("GPU 卡时", `${(Number(stats.gpu_hours) || 0).toFixed(1)}`, "已结束任务");
+    els.statsResult.append(cards);
+
+    const failures = Array.isArray(stats.failure_reasons) ? stats.failure_reasons : [];
+    const failBox = make("div", "stats-section");
+    failBox.append(make("div", "stats-section-title", "失败原因 Top"));
+    if (failures.length) {
+      const list = make("div", "stats-fail-list");
+      for (const item of failures) {
+        const row = make("div", "stats-fail-row");
+        row.append(
+          make("span", "stats-fail-label", item.label || "-"),
+          make("span", "stats-fail-count", `${item.count} 次`),
+        );
+        list.append(row);
+      }
+      failBox.append(list);
+    } else {
+      failBox.append(make("div", "usage-empty", "该时间范围内没有失败任务。"));
+    }
+    els.statsResult.append(failBox);
+
+    const daily = Array.isArray(stats.daily) ? stats.daily : [];
+    const trendBox = make("div", "stats-section");
+    trendBox.append(make("div", "stats-section-title", "按日趋势"));
+    if (daily.length) {
+      const maxJobs = Math.max(1, ...daily.map((day) => Number(day.jobs) || 0));
+      for (const day of daily) {
+        const jobs = Number(day.jobs) || 0;
+        const row = make("div", "stats-day-row");
+        const label = make("span", "stats-day-date", String(day.date || "").slice(5));
+        const track = make("div", "stats-day-track");
+        const bar = make("div", "stats-day-bar");
+        bar.style.width = `${Math.max(2, (jobs / maxJobs) * 100)}%`;
+        const meta = make(
+          "span",
+          "stats-day-meta",
+          `${jobs} 个 · 成功 ${day.completed || 0} · 失败 ${day.failed || 0} · ${(Number(day.gpu_hours) || 0).toFixed(1)} 卡时`,
+        );
+        track.append(bar, meta);
+        row.append(label, track);
+        row.title = `${day.date} · 任务 ${jobs} · 成功 ${day.completed || 0} · 失败 ${day.failed || 0} · GPU 卡时 ${(Number(day.gpu_hours) || 0).toFixed(2)}`;
+        trendBox.append(row);
+      }
+    } else {
+      trendBox.append(make("div", "usage-empty", "暂无按日数据。"));
+    }
+    els.statsResult.append(trendBox);
+  }
+
+  async function loadStats(force = false) {
+    if (!invoke || statsLoading) return;
+    statsLoading = true;
+    els.statsError.classList.add("hidden");
+    els.statsLoading.classList.remove("hidden");
+    els.statsRun.disabled = true;
+    try {
+      const days = Number(els.statsDays.value) || 7;
+      const stats = await invoke("fetch_history_stats", { days, force });
+      renderStats(stats);
+    } catch (error) {
+      els.statsError.textContent = errText(error);
+      els.statsError.classList.remove("hidden");
+      clear(els.statsResult);
+    } finally {
+      statsLoading = false;
+      els.statsLoading.classList.add("hidden");
+      els.statsRun.disabled = false;
+    }
+  }
+
+  function openStats() {
+    els.statsModal.classList.remove("hidden");
+    loadStats(false);
+  }
+
+  function closeStats() {
+    els.statsModal.classList.add("hidden");
+  }
+
   function renderDetail() {
     const row =
       ((state.snapshot && state.snapshot.jobs) || []).find(
@@ -1103,6 +1501,7 @@
 
   function renderAll() {
     renderNodeCards();
+    renderPendingPanel();
     renderJobsTable();
     renderDetail();
     renderStatus();
@@ -1552,6 +1951,13 @@
     els.emailFrom.value = email.from || "";
     els.emailTo.value = email.to || "";
     els.emailKeyword.value = email.keyword || "";
+    if (els.emailNodes) els.emailNodes.value = email.nodes || "";
+    if (els.emailNotifyStart) els.emailNotifyStart.checked = Boolean(email.notify_start);
+    if (els.emailNotifySuccess) els.emailNotifySuccess.checked = email.notify_success !== false;
+    if (els.emailNotifyFailure) els.emailNotifyFailure.checked = email.notify_failure !== false;
+    if (els.webhookKind) els.webhookKind.value = email.webhook_kind || "none";
+    if (els.webhookUrl) els.webhookUrl.value = email.webhook_url || "";
+    if (els.webhookStatus) els.webhookStatus.textContent = "";
     if (els.emailScan) {
       const scanValue = email.scan || "1m";
       const isPreset = EMAIL_SCAN_OPTIONS.some((option) => option.value === scanValue);
@@ -1816,12 +2222,13 @@
     clear(els.emailStatusCard);
     const email = (state.settings && state.settings.email) || {};
     const data = emailStatusData || {};
-    const enabled = Boolean(email.enabled);
+    const webhookOn = Boolean(email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none");
+    const enabled = Boolean(email.enabled || webhookOn);
     const head = make("div", "scheduler-status-head");
     head.append(make("span", "scheduler-task-name", "邮件提醒"));
     let badgeClass = "paused";
     let badgeLabel = "未启用";
-    if (enabled && !data.smtp_configured) {
+    if (enabled && !data.smtp_configured && !webhookOn) {
       badgeClass = "missing";
       badgeLabel = "发件邮箱未配置";
     } else if (enabled) {
@@ -1863,6 +2270,23 @@
       data.smtp_user
         ? `${data.smtp_user}${data.smtp_host ? "（" + data.smtp_host + "）" : ""}`
         : "未配置",
+    );
+    add(
+      "提醒事件",
+      [
+        email.notify_start ? "任务开始" : null,
+        email.notify_success !== false ? "成功完成" : null,
+        email.notify_failure !== false ? "失败 / 取消" : null,
+      ]
+        .filter(Boolean)
+        .join(" / ") || "无",
+    );
+    add("节点过滤", String(email.nodes || "").trim() || "全部节点");
+    add(
+      "群机器人",
+      webhookOn
+        ? { wecom: "企业微信", dingtalk: "钉钉", feishu: "飞书" }[email.webhook_kind] || email.webhook_kind
+        : "未启用",
     );
     els.emailStatusCard.append(grid);
 
@@ -1931,11 +2355,69 @@
     renderEmailStatusCard();
   }
 
-  // —— 网页版：客户端定时扫描任务状态，发现结束任务后请求管理员邮箱发信 ——
+  // —— 网页版：客户端定时扫描任务状态，发现开始/结束任务后通知管理员邮箱或群机器人 ——
+  function emailJobMatches(email, job) {
+    const keyword = String(email.keyword || "").trim().toLowerCase();
+    if (keyword && !String(job.name || "").toLowerCase().includes(keyword)) return false;
+    const nodes = String(email.nodes || "")
+      .split(/[,;\s]+/)
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+    if (nodes.length) {
+      const jobNodes = String(job.nodes || "")
+        .toLowerCase()
+        .split(",")
+        .map((item) => item.trim());
+      if (!nodes.some((node) => jobNodes.includes(node))) return false;
+    }
+    return true;
+  }
+
+  function webhookLines(kind, jobs) {
+    if (kind === "started") {
+      return {
+        title: `Tyson Slurm：任务开始（${jobs.length} 个）`,
+        lines: jobs.map(
+          (job) =>
+            `· ${job.job_name} (#${job.job_id}) — ${job.state} · 节点 ${job.nodes} · ${job.gpus || 0} GPU`,
+        ),
+      };
+    }
+    const failed = jobs.filter((job) => job.state !== "COMPLETED").length;
+    const title =
+      failed === 0
+        ? `Tyson Slurm：任务完成（${jobs.length} 个）`
+        : failed === jobs.length
+          ? `Tyson Slurm：任务结束（${jobs.length} 个，均未成功）`
+          : `Tyson Slurm：任务结束（${jobs.length} 个，${failed} 个未成功）`;
+    return {
+      title,
+      lines: jobs.map(
+        (job) =>
+          `· ${job.job_name} (#${job.job_id}) — ${job.state} · 节点 ${job.nodes} · exit ${job.exit_code} · 用时 ${job.elapsed}`,
+      ),
+    };
+  }
+
+  async function sendWebhookBatch(email, kind, jobs) {
+    if (!email.webhook_enabled || !email.webhook_kind || email.webhook_kind === "none" || !email.webhook_url) return;
+    const message = webhookLines(kind, jobs);
+    await invoke("send_webhook", {
+      kind: email.webhook_kind,
+      url: email.webhook_url,
+      title: message.title,
+      lines: message.lines,
+    });
+  }
+
   async function runEmailScan() {
     if (!invoke || !window.__TYSON_WEB__ || emailScanRunning) return;
     const email = (state.settings && state.settings.email) || {};
-    if (!email.enabled || !email.to) return;
+    const emailReady = Boolean(email.enabled && email.to);
+    const webhookReady = Boolean(
+      email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none" && email.webhook_url,
+    );
+    if (!emailReady && !webhookReady) return;
     emailScanRunning = true;
     try {
       const scanKey = "tyson-web-email-scan-v1";
@@ -1948,30 +2430,56 @@
       const now = Date.now();
       const lastScanAt = Number(scanState.lastScanAt) || 0;
       const previousIds = Array.isArray(scanState.activeIds) ? scanState.activeIds : null;
+      const previousStates =
+        scanState.activeStates && typeof scanState.activeStates === "object"
+          ? scanState.activeStates
+          : null;
       const notified = Array.isArray(scanState.notified) ? scanState.notified : [];
       const active = await invoke("fetch_snapshot", { range: "active" });
       const activeJobs = (active && active.jobs) || [];
       const activeIds = activeJobs.map((job) => job.id);
+      const activeStates = {};
+      for (const job of activeJobs) activeStates[job.id] = baseState(job.state);
       const runningJobs = activeJobs.filter((job) => stateRank(job.state) === 0);
       const activeTotal = runningJobs.length;
-      const keywordLc = String(email.keyword || "").trim().toLowerCase();
-      const activeMatched = runningJobs.filter(
-        (job) => !keywordLc || String(job.name || "").toLowerCase().includes(keywordLc),
-      ).length;
+      const activeMatched = runningJobs.filter((job) => emailJobMatches(email, job)).length;
       const activeSet = new Set(activeIds);
       const newlyNotified = [];
+      const started = [];
       // 首次扫描或离开超过 6 小时：只建立基线，不补发历史任务。
       const canNotify = previousIds !== null && lastScanAt > 0 && now - lastScanAt <= 6 * 3600 * 1000;
       if (canNotify) {
+        // 任务开始：新出现为 RUNNING，或由 PENDING 变为 RUNNING
+        if (email.notify_start) {
+          for (const job of runningJobs) {
+            const prevState = previousStates ? previousStates[job.id] : undefined;
+            const wasRunning = prevState !== undefined ? stateRank(prevState) === 0 : false;
+            if (wasRunning) continue;
+            if (!emailJobMatches(email, job)) continue;
+            started.push({
+              job_id: job.id,
+              job_name: job.name || "",
+              state: "RUNNING",
+              nodes: job.nodes || "",
+              exit_code: "",
+              elapsed: job.elapsed || "0:00",
+              end: "",
+              gpus: job.gpus || 0,
+            });
+          }
+        }
+        // 任务结束：活跃列表消失 + 24h 快照为终态
         const vanished = previousIds.filter((id) => !activeSet.has(id));
         if (vanished.length) {
           const recent = await invoke("fetch_snapshot", { range: "24h" });
           const rows = (recent && recent.jobs) || [];
-          const keyword = String(email.keyword || "").trim().toLowerCase();
           for (const row of rows) {
             if (!vanished.includes(row.id)) continue;
             if (!isTerminalState(row.state)) continue;
-            if (keyword && !String(row.name || "").toLowerCase().includes(keyword)) continue;
+            if (!emailJobMatches(email, row)) continue;
+            const completed = baseState(row.state) === "COMPLETED";
+            if (completed && email.notify_success === false) continue;
+            if (!completed && email.notify_failure === false) continue;
             const endMs = parseTimeMs(row.end);
             if (endMs !== null && endMs < lastScanAt - 5 * 60 * 1000) continue;
             const key = `${row.id}|${row.end}|${baseState(row.state)}`;
@@ -1988,6 +2496,7 @@
                 exit_code: row.exit_code || "",
                 elapsed: row.elapsed || "",
                 end: row.end || "",
+                gpus: row.gpus || 0,
               },
             });
           }
@@ -1996,12 +2505,35 @@
       let nextActiveIds = activeIds;
       let sendError = "";
       let sentNow = false;
+      if (started.length) {
+        try {
+          if (emailReady) {
+            await invoke("notify_job_started", {
+              email: email.to,
+              jobIds: started.map((job) => job.job_id),
+            });
+          }
+          if (webhookReady) await sendWebhookBatch(email, "started", started);
+          sentNow = true;
+        } catch (error) {
+          sendError = errText(error);
+        }
+      }
       if (newlyNotified.length) {
         try {
-          await invoke("notify_job_finished", {
-            email: email.to,
-            jobIds: newlyNotified.map((item) => item.id),
-          });
+          if (emailReady) {
+            await invoke("notify_job_finished", {
+              email: email.to,
+              jobIds: newlyNotified.map((item) => item.id),
+            });
+          }
+          if (webhookReady) {
+            await sendWebhookBatch(
+              email,
+              "finished",
+              newlyNotified.map((item) => item.info),
+            );
+          }
           for (const item of newlyNotified) notified.push(item.key);
           sentNow = true;
         } catch (error) {
@@ -2010,7 +2542,10 @@
           nextActiveIds = Array.from(new Set([...(previousIds || []), ...activeIds]));
         }
       }
-      const lastFinished = sentNow ? newlyNotified.map((item) => item.info) : scanState.lastFinished || [];
+      const lastFinished =
+        newlyNotified.length && !sendError
+          ? newlyNotified.map((item) => item.info)
+          : scanState.lastFinished || [];
       const lastResult = sendError
         ? "error"
         : sentNow
@@ -2021,6 +2556,7 @@
       const nextState = {
         lastScanAt: now,
         activeIds: nextActiveIds,
+        activeStates,
         notified: notified.slice(-300),
         activeTotal,
         activeMatched,
@@ -2034,8 +2570,8 @@
         /* localStorage 不可用时仅本次会话内去重 */
       }
       emailScanStatus = sendError
-        ? `邮件发送失败：${sendError}`
-        : `上次扫描 ${formatClock(now)}${newlyNotified.length ? ` · 已通知 ${newlyNotified.length} 个任务` : ""}`;
+        ? `通知发送失败：${sendError}`
+        : `上次扫描 ${formatClock(now)}${newlyNotified.length + started.length ? ` · 已通知 ${newlyNotified.length + started.length} 个任务` : ""}`;
       renderEmailStatusLine();
       refreshEmailStatus();
     } catch (error) {
@@ -2049,7 +2585,11 @@
   function emailSchedulerTick() {
     if (!window.__TYSON_WEB__ || !invoke) return;
     const email = (state.settings && state.settings.email) || {};
-    if (!email.enabled || !email.to) return;
+    const emailReady = Boolean(email.enabled && email.to);
+    const webhookReady = Boolean(
+      email.webhook_enabled && email.webhook_kind && email.webhook_kind !== "none" && email.webhook_url,
+    );
+    if (!emailReady && !webhookReady) return;
     const now = Date.now();
     if (!emailNextScanAt) emailNextScanAt = nextEmailScanAt(email.scan, now);
     if (now >= emailNextScanAt) {
@@ -2073,6 +2613,25 @@
     } catch (error) {
       els.emailStatus.textContent = "";
       showSettingsError(`测试邮件发送失败：${errText(error)}`);
+    }
+  }
+
+  async function sendWebhookTest() {
+    if (!invoke) return;
+    const kind = els.webhookKind ? els.webhookKind.value : "none";
+    const url = els.webhookUrl ? els.webhookUrl.value.trim() : "";
+    if (kind === "none" || !url) {
+      showSettingsError("请先选择群机器人类型并填写 Webhook 地址。");
+      return;
+    }
+    els.settingsError.classList.add("hidden");
+    if (els.webhookStatus) els.webhookStatus.textContent = "正在发送测试消息…";
+    try {
+      await invoke("test_webhook", { kind, url });
+      if (els.webhookStatus) els.webhookStatus.textContent = "测试消息已发送，请查看群消息。";
+    } catch (error) {
+      if (els.webhookStatus) els.webhookStatus.textContent = "";
+      showSettingsError(`群机器人测试失败：${errText(error)}`);
     }
   }
 
@@ -2135,7 +2694,15 @@
       to: els.emailTo.value.trim(),
       keyword: els.emailKeyword.value.trim(),
       scan: (els.emailScan && els.emailScan.value) || "1m",
+      nodes: els.emailNodes ? els.emailNodes.value.trim() : "",
+      notify_start: els.emailNotifyStart ? els.emailNotifyStart.checked : false,
+      notify_success: els.emailNotifySuccess ? els.emailNotifySuccess.checked : true,
+      notify_failure: els.emailNotifyFailure ? els.emailNotifyFailure.checked : true,
+      webhook_kind: els.webhookKind ? els.webhookKind.value || "none" : "none",
+      webhook_url: els.webhookUrl ? els.webhookUrl.value.trim() : "",
+      webhook_enabled: false,
     };
+    email.webhook_enabled = email.webhook_kind !== "none" && Boolean(email.webhook_url);
     let scanValue = (els.emailScan && els.emailScan.value) || "1m";
     if (scanValue === "custom") {
       const custom = (els.emailScanCustom && els.emailScanCustom.value.trim()) || "";
@@ -2203,6 +2770,20 @@
     if (window.__TYSON_WEB__ && email.enabled && !emailAddresses.length) {
       showSettingsError("开启邮件提醒前请填写收件邮箱。");
       return;
+    }
+    if (email.webhook_enabled) {
+      const kind = email.webhook_kind;
+      const url = email.webhook_url;
+      const hostOk =
+        (kind === "wecom" && url.startsWith("https://qyapi.weixin.qq.com/")) ||
+        (kind === "dingtalk" && url.startsWith("https://oapi.dingtalk.com/")) ||
+        (kind === "feishu" && url.startsWith("https://open.feishu.cn/"));
+      if (!hostOk) {
+        showSettingsError(
+          "webhook 地址必须是官方 https 域名（企业微信 qyapi.weixin.qq.com / 钉钉 oapi.dingtalk.com / 飞书 open.feishu.cn）。",
+        );
+        return;
+      }
     }
     if (!window.__TYSON_WEB__ && email.enabled) {
       if (!email.smtp_host) {
@@ -2287,6 +2868,10 @@
       showSettingsError(errText(error));
     }
   }
+  function toast(message) {
+    showToast(message);
+  }
+
   function showToast(message) {
     els.toast.textContent = message;
     els.toast.classList.remove("hidden");
@@ -2845,6 +3430,13 @@
     });
     els.usageBtn.addEventListener("click", openUsage);
     els.usageClose.addEventListener("click", closeUsage);
+    if (els.statsBtn) {
+      els.statsBtn.addEventListener("click", openStats);
+      els.statsClose.addEventListener("click", closeStats);
+      els.statsModal.querySelector("[data-close-stats]").addEventListener("click", closeStats);
+      els.statsRun.addEventListener("click", () => loadStats(true));
+      els.statsDays.addEventListener("change", () => loadStats(false));
+    }
     els.usageModal
       .querySelector("[data-close-usage]")
       .addEventListener("click", closeUsage);
@@ -2878,6 +3470,9 @@
     }
     if (els.emailScan) {
       els.emailScan.addEventListener("change", toggleEmailScanCustom);
+    }
+    if (els.webhookTest) {
+      els.webhookTest.addEventListener("click", sendWebhookTest);
     }
     if (els.settingCacheDirPick) {
       els.settingCacheDirPick.addEventListener("click", async () => {
@@ -2981,6 +3576,41 @@
         writeUrlState();
         return;
       }
+      const copyScancelBtn = event.target.closest("[data-action='copy-scancel']");
+      if (copyScancelBtn) {
+        const id = state.selectedId;
+        if (id) {
+          const ok = await copyText(`scancel ${id}`);
+          toast(ok ? `已复制：scancel ${id}（仅复制，不会执行）` : "复制失败，请手动复制");
+        }
+        return;
+      }
+      const copyScontrolBtn = event.target.closest("[data-action='copy-scontrol']");
+      if (copyScontrolBtn) {
+        const id = state.selectedId;
+        if (id) {
+          const ok = await copyText(`scontrol show job ${id}`);
+          toast(ok ? `已复制：scontrol show job ${id}` : "复制失败，请手动复制");
+        }
+        return;
+      }
+      const downloadBtn = event.target.closest("[data-action='download-log']");
+      if (downloadBtn) {
+        downloadCurrentLog();
+        return;
+      }
+      const copyPathBtn = event.target.closest("[data-action='copy-log-path']");
+      if (copyPathBtn) {
+        const isErrorTab = state.logTab === "error";
+        const logPath = isErrorTab
+          ? state.resolvedStderrPath || (state.details && state.details.stderr_path) || ""
+          : state.resolvedStdoutPath || (state.details && state.details.stdout_path) || "";
+        if (logPath) {
+          const ok = await copyText(logPath);
+          toast(ok ? "已复制日志路径" : "复制失败，请手动复制");
+        }
+        return;
+      }
       const actionButton = event.target.closest("[data-action='refresh-logs']");
       if (actionButton) {
         await refreshLogs();
@@ -3005,6 +3635,14 @@
         if (path) await loadCandidateLog(path);
       }
     });
+    if (els.pendingPanel) {
+      els.pendingPanel.addEventListener("click", async (event) => {
+        const item = event.target.closest("[data-job-id]");
+        if (!item || !item.dataset.jobId) return;
+        await loadDetails(item.dataset.jobId, { clear: true });
+        writeUrlState();
+      });
+    }
     els.jobsBody.addEventListener("click", async (event) => {
       const tr = event.target.closest("tr[data-job-id]");
       if (!tr) return;
@@ -3032,13 +3670,15 @@
       if (event.key === "Escape") {
         const modalOpen =
           !els.settingsModal.classList.contains("hidden") ||
-          !els.usageModal.classList.contains("hidden");
+          !els.usageModal.classList.contains("hidden") ||
+          (els.statsModal && !els.statsModal.classList.contains("hidden"));
         if (!modalOpen && state.selectedId) {
           deselectJob();
           return;
         }
         closeSettings();
         closeUsage();
+        closeStats();
       } else if (event.key === "F5") {
         event.preventDefault();
         refreshSnapshot({ refreshDetails: false });

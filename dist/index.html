@@ -23,6 +23,7 @@
           </label>
           <button id="refresh-btn" class="btn btn-primary">刷新</button>
           <button id="usage-btn" class="btn">使用统计</button>
+          <button id="stats-btn" class="btn">任务统计</button>
           <button id="settings-btn" class="btn btn-scheduler">
             <span id="scheduler-dot" class="status-dot neutral"></span>
             设置
@@ -71,6 +72,8 @@
             <h2>节点概览</h2>
           </div>
           <div id="node-cards" class="node-cards"></div>
+
+          <div id="pending-panel" class="pending-panel hidden"></div>
 
           <div class="section-head jobs-head">
             <div class="jobs-title">
@@ -261,6 +264,14 @@
                     <select id="setting-email-scan"></select>
                     <input id="setting-email-scan-custom" type="text" class="hidden" placeholder="自定义：45s / 3m / 2h / 07:30 / cron 如 */15 * * * *" autocomplete="off" />
                   </div>
+                  <label for="setting-email-nodes">节点过滤（可选）</label>
+                  <input id="setting-email-nodes" type="text" placeholder="留空 = 全部节点；如 gpu4038,gpu4039" autocomplete="off" />
+                </div>
+                <div class="email-events">
+                  <span class="email-events-label">提醒事件</span>
+                  <label class="settings-check"><input type="checkbox" id="setting-email-notify-start" /><span>任务开始</span></label>
+                  <label class="settings-check"><input type="checkbox" id="setting-email-notify-success" checked /><span>成功完成</span></label>
+                  <label class="settings-check"><input type="checkbox" id="setting-email-notify-failure" checked /><span>失败 / 取消</span></label>
                 </div>
                 <div class="email-actions">
                   <button type="button" class="btn" id="setting-email-test">发送测试邮件</button>
@@ -268,6 +279,26 @@
                 </div>
                 <p class="hint" id="setting-email-hint"></p>
               </div>
+              <div class="email-account-box webhook-box">
+                <h4>群机器人（可选）</h4>
+                <p class="hint">任务通知同时推送到企业微信 / 钉钉 / 飞书群机器人（网页版与桌面版都可用）；与邮件提醒共用上面的定时扫描、关键词、节点过滤和提醒事件。</p>
+                <div class="form-grid">
+                  <label for="setting-webhook-kind">机器人类型</label>
+                  <select id="setting-webhook-kind">
+                    <option value="none">不启用</option>
+                    <option value="wecom">企业微信</option>
+                    <option value="dingtalk">钉钉</option>
+                    <option value="feishu">飞书</option>
+                  </select>
+                  <label for="setting-webhook-url">Webhook 地址</label>
+                  <input id="setting-webhook-url" type="text" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off" />
+                </div>
+                <div class="email-actions">
+                  <button type="button" class="btn" id="setting-webhook-test">测试群机器人</button>
+                  <span id="setting-webhook-status" class="hint"></span>
+                </div>
+              </div>
+
               <details class="email-admin-box" id="setting-email-admin">
                 <summary id="setting-email-admin-title">管理员：统一发件邮箱（SMTP）</summary>
                 <div class="form-grid">
@@ -369,6 +400,30 @@
         </div>
         <div id="usage-error" class="form-error hidden"></div>
         <div id="usage-result" class="usage-result"></div>
+      </div>
+    </div>
+
+    <div id="stats-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" data-close-stats></div>
+      <div class="modal-card stats-modal-card">
+        <div class="modal-head">
+          <h2>任务统计</h2>
+          <button class="icon-btn" id="stats-close" aria-label="关闭">×</button>
+        </div>
+        <p class="panel-desc">
+          基于 Slurm 会计记录（sacct）统计：成功率、平均/最长用时、排队等待（Eligible→Start）、失败原因 Top、按日趋势（任务数 / 成功 / 失败 / GPU 卡时）。结果按 5 分钟缓存，并按日持久化到本地历史文件。
+        </p>
+        <div class="usage-actions">
+          <select id="stats-days">
+            <option value="1">近 24 小时</option>
+            <option value="7" selected>近 7 天</option>
+            <option value="30">近 30 天</option>
+          </select>
+          <button id="stats-run" class="btn btn-primary">开始统计</button>
+          <span id="stats-loading" class="detail-loading hidden"><span class="spinner"></span>正在统计…</span>
+        </div>
+        <div id="stats-error" class="form-error hidden"></div>
+        <div id="stats-result" class="stats-result"></div>
       </div>
     </div>
 

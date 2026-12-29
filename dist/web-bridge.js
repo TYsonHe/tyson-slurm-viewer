@@ -31,8 +31,32 @@
   };
   // 邮件提醒里“我的收件邮箱 / 关键词 / 开关 / 定时扫描”按浏览器保存（localStorage）。
   // 管理员统一发件邮箱（SMTP）由服务器环境变量配置，浏览器端不读取也不发送。
-  const EMAIL_LOCAL_KEYS = ["to", "keyword", "enabled", "scan"];
-  const DEFAULT_LOCAL_EMAIL = { to: "", keyword: "", enabled: false, scan: "1m" };
+  const EMAIL_LOCAL_KEYS = [
+    "to",
+    "keyword",
+    "enabled",
+    "scan",
+    "nodes",
+    "notify_start",
+    "notify_success",
+    "notify_failure",
+    "webhook_kind",
+    "webhook_url",
+    "webhook_enabled",
+  ];
+  const DEFAULT_LOCAL_EMAIL = {
+    to: "",
+    keyword: "",
+    enabled: false,
+    scan: "1m",
+    nodes: "",
+    notify_start: false,
+    notify_success: true,
+    notify_failure: true,
+    webhook_kind: "none",
+    webhook_url: "",
+    webhook_enabled: false,
+  };
 
   function loadLocalSettings() {
     try {

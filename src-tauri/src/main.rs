@@ -5,6 +5,7 @@ mod config;
 mod email;
 mod email_service;
 mod monitor;
+mod webhook;
 mod slurm;
 mod usage;
 
@@ -492,6 +493,64 @@ fn get_email_status(state: State<AppState>) -> serde_json::Value {
 }
 
 #[tauri::command]
+async fn save_log_file(file_name: String, content: String) -> Result<Option<String>, String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("保存日志")
+        .set_file_name(&file_name)
+        .save_file()
+        .await;
+    let Some(handle) = handle else {
+        return Ok(None);
+    };
+    let path = handle.path().to_path_buf();
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入文件失败：{e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn fetch_history_stats(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+    force: Option<bool>,
+) -> Result<slurm::HistoryStats, String> {
+    let days = days.unwrap_or(7).clamp(1, 90);
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "读取配置失败：配置锁异常。".to_string())?
+        .clone();
+    let cache = state.cache.clone();
+    let cache_key = cache::usage_cache_key(
+        &format!("history_stats|{days}"),
+        cache::now_secs() / cache::USAGE_BUCKET_SECS,
+    );
+    if !force.unwrap_or(false) {
+        if let Some(entry) = cache.usage(&cache_key) {
+            if let Ok(stats) = serde_json::from_value::<slurm::HistoryStats>(entry.value) {
+                return Ok(stats);
+            }
+        }
+    }
+    let mut stats = tauri::async_runtime::spawn_blocking(move || slurm::fetch_history_stats(&settings, days))
+        .await
+        .map_err(|error| format!("后台统计线程失败：{error}"))??;
+    let daily_path = Settings::config_path()
+        .parent()
+        .map(|parent| parent.join("stats-daily.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("stats-daily.json"));
+    slurm::merge_daily_history(&daily_path, &mut stats, chrono::Local::now());
+    if let Ok(value) = serde_json::to_value(&stats) {
+        cache.store_usage(&cache_key, value);
+    }
+    Ok(stats)
+}
+
+#[tauri::command]
+fn test_webhook(kind: String, url: String) -> Result<(), String> {
+    webhook::send_test(&kind, &url)
+}
+
+#[tauri::command]
 async fn fetch_available_nodes(
     state: State<'_, AppState>,
     force: Option<bool>,
@@ -611,7 +670,10 @@ fn main() {
             run_monitor_now,
             send_test_notification,
             send_test_email,
-            get_email_status
+            get_email_status,
+            fetch_history_stats,
+            test_webhook,
+            save_log_file
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tyson Slurm Viewer 失败");

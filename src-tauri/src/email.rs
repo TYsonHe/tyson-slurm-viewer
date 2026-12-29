@@ -19,6 +19,8 @@ pub struct FinishedJobInfo {
     pub exit_code: String,
     pub elapsed: String,
     pub end: String,
+    #[serde(default)]
+    pub gpus: u32,
 }
 
 impl FinishedJobInfo {
@@ -31,6 +33,7 @@ impl FinishedJobInfo {
             exit_code: job.exit_code.clone(),
             elapsed: job.elapsed.clone(),
             end: job.end.clone(),
+            gpus: job.gpus,
         }
     }
 }
@@ -277,6 +280,28 @@ pub fn send_finished_jobs(
     send_mail(settings, to, &subject, &body)
 }
 
+/// 发送任务开始通知（PENDING→RUNNING 或新出现运行中的任务）。
+pub fn send_started_jobs(
+    settings: &EmailSettings,
+    to: &[String],
+    jobs: &[FinishedJobInfo],
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let subject = format!("Tyson Slurm：任务开始（{} 个）", jobs.len());
+    let mut body = String::new();
+    body.push_str("以下任务已开始运行：\r\n\r\n");
+    for job in jobs {
+        body.push_str(&format!(
+            "· {} (#{}) — {} · 节点 {} · {} GPU\r\n",
+            job.job_name, job.job_id, job.state, job.nodes, job.gpus
+        ));
+    }
+    body.push_str("\r\n—— Tyson Slurm Viewer 自动提醒\r\n");
+    send_mail(settings, to, &subject, &body)
+}
+
 /// 发送测试邮件。
 pub fn send_test(settings: &EmailSettings, to: &[String]) -> Result<(), String> {
     let subject = "Tyson Slurm 邮件提醒测试";
@@ -372,6 +397,13 @@ mod tests {
             to: "to@example.com".to_string(),
             keyword: String::new(),
             scan: "1m".to_string(),
+            nodes: String::new(),
+            notify_start: false,
+            notify_success: true,
+            notify_failure: true,
+            webhook_kind: "none".to_string(),
+            webhook_url: String::new(),
+            webhook_enabled: false,
         };
         send_mail(
             &settings,

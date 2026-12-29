@@ -14,6 +14,8 @@ mod config;
 mod email;
 #[path = "../../src-tauri/src/slurm.rs"]
 mod slurm;
+#[path = "../../src-tauri/src/webhook.rs"]
+mod webhook;
 #[path = "../../src-tauri/src/usage.rs"]
 mod usage;
 
@@ -634,6 +636,137 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
         }
 
         "get_monitor_status" => Ok(monitor_status(&current)),
+
+        "fetch_history_stats" => {
+            let days = args.get("days").and_then(Value::as_u64).unwrap_or(7).clamp(1, 90) as u32;
+            let cache_key = cache::usage_cache_key(
+                &format!("history_stats|{days}"),
+                cache::now_secs() / cache::USAGE_BUCKET_SECS,
+            );
+            if !arg_force("force") {
+                if let Some(entry) = state.cache.usage(&cache_key) {
+                    return Ok(entry.value);
+                }
+            }
+            let mut stats = slurm::fetch_history_stats(&current, days)?;
+            let daily_path = state
+                .config_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("stats-daily.json");
+            slurm::merge_daily_history(&daily_path, &mut stats, chrono::Local::now());
+            let value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+            state.cache.store_usage(&cache_key, value.clone());
+            Ok(value)
+        }
+
+        "test_webhook" => {
+            webhook::send_test(&arg_str("kind"), &arg_str("url")).map(|_| json!({ "ok": true }))
+        }
+
+        // 网页版由浏览器端扫描触发：把通知内容（标题 + 行）发给服务器，由服务器 POST 到群机器人。
+        "send_webhook" => {
+            let kind = arg_str("kind");
+            let url = arg_str("url");
+            let title = arg_str("title");
+            let lines: Vec<String> = args
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            {
+                let mut runtime = lock(&state.email_runtime);
+                let now = cache::now_secs();
+                if let Some(last) = runtime.last_notify_at {
+                    if now < last + 1 {
+                        return Err("通知发送过于频繁，请稍后再试。".to_string());
+                    }
+                }
+                runtime.last_notify_at = Some(now);
+            }
+            let result = webhook::send_webhook(&kind, &url, &title, &lines);
+            if let Err(error) = &result {
+                if let Ok(mut runtime) = state.email_runtime.lock() {
+                    runtime.last_error = Some(format!("群机器人发送失败：{error}"));
+                }
+            }
+            result.map(|_| json!({ "ok": true }))
+        }
+
+        // 浏览器扫描到新开始运行的任务后调用：用管理员邮箱发送“任务开始”邮件。
+        "notify_job_started" => {
+            let address = arg_str("email").trim().to_lowercase();
+            if !email::is_valid_email(&address) {
+                return Err("收件邮箱格式不正确。".to_string());
+            }
+            if !email::smtp_ready(&current.email) {
+                return Err("管理员尚未配置发件邮箱（SMTP）。".to_string());
+            }
+            let job_ids: Vec<String> = args
+                .get("jobIds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if job_ids.is_empty() {
+                return Err("没有需要通知的任务。".to_string());
+            }
+            let active: Vec<slurm::JobRow> = state
+                .cache
+                .latest_snapshot("active")
+                .and_then(|entry| serde_json::from_value::<slurm::Snapshot>(entry.value).ok())
+                .map(|snapshot| snapshot.jobs)
+                .unwrap_or_default();
+            let started: Vec<slurm::JobRow> = job_ids
+                .iter()
+                .filter_map(|id| {
+                    active
+                        .iter()
+                        .find(|row| &row.id == id && slurm::state_rank(&row.state) == 0)
+                        .cloned()
+                })
+                .collect();
+            if started.is_empty() {
+                return Err("这些任务不在当前运行中的任务里（可能已结束）。".to_string());
+            }
+            {
+                let mut runtime = lock(&state.email_runtime);
+                let now = cache::now_secs();
+                if let Some(last) = runtime.last_notify_at {
+                    if now < last + 2 {
+                        return Err("邮件发送过于频繁，请稍后再试。".to_string());
+                    }
+                }
+                runtime.last_notify_at = Some(now);
+            }
+            let infos: Vec<email::FinishedJobInfo> = started
+                .iter()
+                .map(email::FinishedJobInfo::from_row)
+                .collect();
+            let result = email::send_started_jobs(&current.email, &[address], &infos);
+            {
+                let mut runtime = lock(&state.email_runtime);
+                match &result {
+                    Ok(()) => {
+                        runtime.last_sent_at = Some(now_rfc3339());
+                        runtime.last_error = None;
+                    }
+                    Err(error) => runtime.last_error = Some(error.clone()),
+                }
+            }
+            result.map(|_| json!({ "sent": infos.len() }))
+        }
 
         "get_email_status" => Ok(email_status_json(state, &current)),
 
@@ -1290,6 +1423,8 @@ mod tests {
             exit_code: "0:0".to_string(),
             work_dir: String::new(),
             submit_line: String::new(),
+            qos: String::new(),
+            account: String::new(),
             source: slurm::JobSource::History,
         }
     }
