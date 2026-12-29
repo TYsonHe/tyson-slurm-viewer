@@ -140,6 +140,7 @@
   let logSearchCount = 0;
   let logSearchTimer = 0;
   let statsLoading = false;
+  let lastRenderedSelection = null;
   let usageResult = null;
   let usageLoading = false;
   let usageError = "";
@@ -620,10 +621,19 @@
     copyScontrol.dataset.action = "copy-scontrol";
     copyScontrol.title = `复制 scontrol show job ${row.id || ""} 命令`;
     titleRow.append(copyScontrol);
-    const closeButton = make("button", "btn detail-close-btn", "× 返回时间轴");
+    const mobileLayout = Boolean(
+      window.matchMedia && window.matchMedia("(max-width: 900px)").matches,
+    );
+    const closeButton = make(
+      "button",
+      "btn detail-close-btn",
+      mobileLayout ? "← 返回列表" : "× 返回时间轴",
+    );
     closeButton.type = "button";
     closeButton.dataset.action = "deselect-job";
-    closeButton.title = "取消选择，回到运行时间轴（Esc）";
+    closeButton.title = mobileLayout
+      ? "取消选择，返回任务列表（Esc）"
+      : "取消选择，回到运行时间轴（Esc）";
     titleRow.append(closeButton);
     els.detailHeader.append(titleRow);
 
@@ -1452,11 +1462,21 @@
       ((state.snapshot && state.snapshot.jobs) || []).find(
         (job) => job.id === state.selectedId,
       ) || null;
+    // 移动端：选中任务时给 #app 加 has-selection，详情变成全屏抽屉
+    const appRoot = document.getElementById("app");
+    if (appRoot) appRoot.classList.toggle("has-selection", Boolean(row));
     if (!row) {
+      lastRenderedSelection = null;
       els.detailContent.classList.add("hidden");
       els.detailEmpty.classList.remove("hidden");
       renderTimeline();
       return;
+    }
+    if (row.id !== lastRenderedSelection) {
+      lastRenderedSelection = row.id;
+      if (window.matchMedia && window.matchMedia("(max-width: 900px)").matches) {
+        els.detailPane.scrollTop = 0;
+      }
     }
     els.detailEmpty.classList.add("hidden");
     els.detailContent.classList.remove("hidden");

@@ -2438,3 +2438,360 @@ button {
   font-size: 12px;
   font-weight: 600;
 }
+
+
+/* ===================== 移动端适配（网页版） ===================== */
+@media (max-width: 900px) {
+  html,
+  body {
+    height: auto;
+    min-height: 100%;
+  }
+
+  body {
+    overflow: auto;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  #app {
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .topbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    min-height: 0;
+    padding: 10px 12px;
+  }
+
+  .brand {
+    gap: 8px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    font-size: 13px;
+  }
+
+  .brand h1 {
+    font-size: 17px;
+  }
+
+  .brand p {
+    font-size: 10.5px;
+  }
+
+  .top-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .top-actions .btn {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .auto-refresh {
+    margin-right: 2px;
+    font-size: 11.5px;
+  }
+
+  .filters {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    align-items: flex-end;
+  }
+
+  .filter-group {
+    flex: 1 1 calc(50% - 8px);
+    min-width: 140px;
+  }
+
+  .filter-group select,
+  .filter-group input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .status-line {
+    flex: 1 1 100%;
+    white-space: normal;
+    font-size: 11px;
+  }
+
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: 12px;
+    padding: 10px 10px 18px;
+    overflow: visible;
+  }
+
+  .list-pane {
+    overflow: visible;
+    padding: 10px 10px 0;
+  }
+
+  .detail-pane {
+    overflow: visible;
+    padding: 12px 12px 14px;
+    min-height: 300px;
+  }
+
+  .detail-empty {
+    overflow: visible;
+  }
+
+  .table-wrap {
+    max-height: 58vh;
+    min-height: 200px;
+  }
+
+  .node-cards {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    max-height: 300px;
+  }
+
+  .pending-list {
+    max-height: 120px;
+  }
+
+  /* 选中任务：详情变成全屏抽屉，列表隐藏；返回按钮回到列表 */
+  #app.has-selection .list-pane {
+    display: none;
+  }
+
+  #app.has-selection .detail-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    padding: 12px 12px 24px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    border: none;
+    border-radius: 0;
+    background: var(--bg);
+  }
+
+  .detail-title-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .detail-name {
+    font-size: 16px;
+  }
+
+  .detail-copy-btn,
+  .detail-close-btn {
+    font-size: 11px;
+    padding: 5px 8px;
+  }
+
+  .meta-grid {
+    grid-template-columns: 84px minmax(0, 1fr);
+    max-height: none;
+  }
+
+  .detail-tabs {
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .log-content {
+    min-height: 120px;
+    max-height: 52vh;
+  }
+
+  .log-search-input {
+    width: 100px;
+  }
+
+  .timeline-axis-label,
+  .timeline-row-label {
+    width: 120px;
+  }
+
+  .timeline-row-time {
+    font-size: 10px;
+  }
+
+  .modal {
+    align-items: flex-start;
+    padding: 10px 0;
+    overflow-y: auto;
+  }
+
+  .modal-card {
+    width: calc(100vw - 16px);
+    max-height: 92vh;
+    padding: 14px 12px;
+  }
+
+  .settings-card {
+    height: auto;
+    max-height: 92vh;
+    padding-bottom: 0;
+    overflow-y: auto;
+  }
+
+  .settings-shell {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: 8px;
+    min-height: auto;
+    overflow: visible;
+  }
+
+  .settings-card .modal-head {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    padding-bottom: 6px;
+    background: #131d2c;
+  }
+
+  /* 底部操作栏固定在弹窗底部，铺满宽度、与弹窗底边齐平 */
+  .settings-card .modal-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 3;
+    margin: 12px -12px 0;
+    padding: 10px 12px;
+    background: #131d2c;
+  }
+
+  .settings-nav {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0 0 6px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-soft);
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .settings-tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 7px 10px;
+  }
+
+  .settings-panels {
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .form-grid {
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 8px 8px;
+  }
+
+  .usage-query-grid {
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 8px 8px;
+  }
+
+  .usage-table-wrap,
+  .stats-result {
+    overflow-x: auto;
+  }
+
+  .stats-cards {
+    grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  }
+
+  .modal-actions {
+    flex-wrap: wrap;
+  }
+
+  .toast {
+    bottom: 12px;
+    max-width: calc(100vw - 24px);
+    text-align: center;
+  }
+}
+
+/* 小屏手机：任务表只保留 状态 / 任务号 / 任务名 / 用时 四列 */
+@media (max-width: 600px) {
+  .jobs-table th:nth-child(4),
+  .jobs-table td:nth-child(4),
+  .jobs-table th:nth-child(5),
+  .jobs-table td:nth-child(5),
+  .jobs-table th:nth-child(7),
+  .jobs-table td:nth-child(7) {
+    display: none;
+  }
+
+  .jobs-table th:nth-child(1) {
+    width: 78px;
+    padding-left: 10px;
+  }
+
+  .jobs-table th:nth-child(2) {
+    width: 94px;
+  }
+
+  .jobs-table th:nth-child(6) {
+    width: 64px;
+  }
+
+  .jobs-table td:first-child {
+    padding-left: 10px;
+  }
+
+  .jobs-table td {
+    padding: 6px 7px;
+  }
+
+  .top-actions .btn {
+    flex: 0 0 auto;
+  }
+
+  .node-cards {
+    grid-template-columns: 1fr;
+  }
+
+  .jobs-table th {
+    padding: 8px 6px;
+    font-size: 10px;
+  }
+
+  .jobs-table td {
+    padding: 6px 6px;
+    font-size: 11.5px;
+  }
+
+  .jobs-table td:first-child {
+    padding-left: 8px;
+  }
+
+  .jobs-table th:nth-child(1) {
+    width: 84px;
+    padding-left: 8px;
+  }
+
+  .jobs-table th:nth-child(2) {
+    width: 78px;
+  }
+
+  .jobs-table th:nth-child(6) {
+    width: 72px;
+  }
+
+  .jobs-table .state-badge {
+    gap: 4px;
+    padding: 2px 6px;
+    font-size: 9.5px;
+  }
+}
