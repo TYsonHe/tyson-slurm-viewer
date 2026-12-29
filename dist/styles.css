@@ -1958,7 +1958,8 @@ button {
   top: 4px;
   bottom: 4px;
   min-width: 2px;
-  padding: 0 7px;
+  box-sizing: border-box;
+  padding: 0;
   border: none;
   border-radius: 5px;
   background: linear-gradient(90deg, #38bdf8, #60a5fa);
@@ -1967,6 +1968,15 @@ button {
   font-weight: 650;
   text-align: left;
   cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 文字内边距放在 span 上：按钮本身无 padding，很窄的条不会被撑宽而越过“现在”红线 */
+.timeline-bar-text {
+  display: block;
+  padding: 0 7px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

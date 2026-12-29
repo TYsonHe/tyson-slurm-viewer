@@ -832,14 +832,13 @@
     return { start, end };
   }
 
-  // 时间 → 横向位置（0..1）。窗口跨度大（未来明显长于过去）时，未来段用对数压缩，
-  // 这样正在运行的部分不会被 7 天后的结束时间挤成一条线。
+  // 时间 → 横向位置（0..1）。跨度大时以“现在”为中心做对称对数压缩：
+  // 越靠近现在越放大（刚启动十几分钟的任务也看得清），越远越压缩（7 天后的结束时间也能看到）。
   function makeTimelineScale(start, now, end) {
     const span = Math.max(1, end - start);
     const pastSpan = Math.max(1, now - start);
     const futureSpan = Math.max(1, end - now);
-    const pastShare = pastSpan / span;
-    const compressed = futureSpan > pastSpan * 2;
+    const compressed = span > 24 * 3600 * 1000 || futureSpan > pastSpan * 2;
     if (!compressed) {
       return {
         compressed: false,
@@ -847,22 +846,30 @@
         t: (fraction) => start + fraction * span,
       };
     }
-    const pastWidth = Math.max(0.35, pastShare);
-    const k = 4;
-    const norm = Math.log1p(k);
+    // c：靠近“现在”的放大尺度（固定 10 分钟：15 分钟前启动的任务也占约 7% 宽度）。
+    const c = 10 * 60 * 1000;
+    const A = Math.log1p(pastSpan / c);
+    const B = Math.log1p(futureSpan / c);
+    const total = A + B;
+    const xNow = A / total;
     return {
       compressed: true,
       x: (ms) => {
         if (ms <= now) {
-          return Math.max(0, Math.min(pastWidth, ((ms - start) / pastSpan) * pastWidth));
+          const d = Math.max(0, now - ms);
+          return Math.max(0, (A - Math.log1p(d / c)) / total);
         }
-        const u = Math.max(0, Math.min(1, (ms - now) / futureSpan));
-        return pastWidth + (1 - pastWidth) * (Math.log1p(k * u) / norm);
+        const d = Math.max(0, ms - now);
+        return Math.min(1, (A + Math.log1p(d / c)) / total);
       },
       t: (fraction) => {
-        if (fraction <= pastWidth) return start + (fraction / pastWidth) * pastSpan;
-        const v = Math.max(0, Math.min(1, (fraction - pastWidth) / (1 - pastWidth)));
-        return now + (Math.expm1(v * norm) / k) * futureSpan;
+        const f = Math.max(0, Math.min(1, fraction));
+        if (f <= xNow) {
+          const L = Math.max(0, A - f * total);
+          return now - c * Math.expm1(L);
+        }
+        const L = Math.max(0, f * total - A);
+        return now + c * Math.expm1(L);
       },
     };
   }
@@ -887,7 +894,7 @@
       make(
         "div",
         "timeline-sub",
-        `现在 ${formatDayClock(now)} · 窗口 ${formatDayClock(start)} → ${formatDayClock(end)}${scale.compressed ? " · 未来按对数压缩" : ""}`,
+        `现在 ${formatDayClock(now)} · 窗口 ${formatDayClock(start)} → ${formatDayClock(end)}${scale.compressed ? " · 近处放大、远处压缩（对数刻度）" : ""}`,
       ),
     );
     head.append(titleWrap);
@@ -974,9 +981,11 @@
         bar.type = "button";
         bar.dataset.jobId = job.id;
         const left = pct(solidStart);
-        const right = pct(solidEnd);
-        bar.style.left = `${left}%`;
-        bar.style.width = `${Math.max(0.5, right - left)}%`;
+        // 右端不超过“现在”红线；很短的条用最小宽度并从红线向左补齐，避免越过红线。
+        const right = Math.min(pct(solidEnd), pct(now));
+        const width = Math.max(0.6, right - left);
+        bar.style.left = `${Math.max(0, right - width)}%`;
+        bar.style.width = `${width}%`;
         bar.title = `${job.name || ""} #${job.id || ""}\n状态 ${job.state || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU\n开始 ${job.start || "-"} · 已用 ${job.elapsed || "-"}${job.time_limit ? " / 时限 " + job.time_limit : ""}${limitEnd !== null ? "\n预计结束 " + formatDayClock(limitEnd) : ""}`;
         bar.append(make("span", "timeline-bar-text", job.name || job.id || "-"));
         track.append(bar);
@@ -989,7 +998,7 @@
           const left = pct(planStart);
           const right = pct(planStop);
           plan.style.left = `${left}%`;
-          plan.style.width = `${Math.max(0.5, right - left)}%`;
+          plan.style.width = `${Math.max(0.6, right - left)}%`;
           plan.title = `预计运行到 ${formatDayClock(planEnd)}（时限 ${job.time_limit}）`;
           track.append(plan);
         }
