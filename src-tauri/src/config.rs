@@ -1,6 +1,8 @@
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +76,221 @@ impl MonitorSettings {
     }
 }
 
+/// 定时扫描的解析结果：间隔 / 每天 HH:MM / 5 段 cron。
+#[derive(Clone, Debug)]
+pub enum ScanSchedule {
+    Interval(Duration),
+    Daily(u32, u32),
+    Cron(CronSpec),
+}
+
+#[derive(Clone, Debug)]
+pub struct CronSpec {
+    pub minutes: Vec<u32>,
+    pub hours: Vec<u32>,
+    pub doms: Vec<u32>,
+    pub months: Vec<u32>,
+    pub dows: Vec<u32>,
+    pub dom_any: bool,
+    pub dow_any: bool,
+}
+
+/// 解析 "daily:HH:MM" 或 "HH:MM" 形式（24 小时制）。
+pub fn daily_hhmm(value: &str) -> Option<(u32, u32)> {
+    let rest = value.strip_prefix("daily:").unwrap_or(value);
+    let (hour, minute) = rest.split_once(':')?;
+    if hour.is_empty() || minute.is_empty() || hour.len() > 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
+    if hour < 24 && minute < 60 {
+        Some((hour, minute))
+    } else {
+        None
+    }
+}
+
+fn parse_cron_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<Vec<u32>> {
+    let mut values: Vec<u32> = Vec::new();
+    for raw in text.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (range_part, step) = match part.split_once('/') {
+            Some((range, step_text)) => {
+                let step: u32 = step_text.parse().ok()?;
+                if step == 0 {
+                    return None;
+                }
+                (range, Some(step))
+            }
+            None => (part, None),
+        };
+        let (start, end) = if range_part == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let a: u32 = a.parse().ok()?;
+            let mut b: u32 = b.parse().ok()?;
+            if is_dow && b == 7 {
+                b = 6;
+            }
+            if a > b || a < min || b > max {
+                return None;
+            }
+            (a, b)
+        } else {
+            let mut n: u32 = range_part.parse().ok()?;
+            if is_dow && n == 7 {
+                n = 0;
+            }
+            if n < min || n > max {
+                return None;
+            }
+            (n, if step.is_some() { max } else { n })
+        };
+        let step = step.unwrap_or(1);
+        let mut value = start;
+        while value <= end {
+            values.push(value);
+            value += step;
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    }
+}
+
+/// 解析 5 段 cron：分 时 日 月 周（周 0=周日，支持 7 也当周日）。
+/// 支持 `*`、`*/n`、`a-b`、`a-b/n`、`a,b,c`、`n`。
+pub fn parse_cron(expr: &str) -> Option<CronSpec> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let minutes = parse_cron_field(fields[0], 0, 59, false)?;
+    let hours = parse_cron_field(fields[1], 0, 23, false)?;
+    let doms = parse_cron_field(fields[2], 1, 31, false)?;
+    let months = parse_cron_field(fields[3], 1, 12, false)?;
+    let dows = parse_cron_field(fields[4], 0, 6, true)?;
+    Some(CronSpec {
+        minutes,
+        hours,
+        doms,
+        months,
+        dows,
+        dom_any: fields[2].trim() == "*",
+        dow_any: fields[4].trim() == "*",
+    })
+}
+
+/// 解析定时扫描设置：
+/// - 间隔：`30s` / `1m` / `5m` / `2h` / `1d`（秒至少 10 秒）
+/// - 每天：`HH:MM` 或 `daily:HH:MM`
+/// - 每小时整点：`hourly`
+/// - cron：`*/15 * * * *`、`0 8 * * 1-5` 等 5 段表达式
+pub fn parse_scan(value: &str) -> Option<ScanSchedule> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text == "hourly" {
+        return parse_cron("0 * * * *").map(ScanSchedule::Cron);
+    }
+    if let Some(unit) = text.chars().last() {
+        let num = &text[..text.len() - unit.len_utf8()];
+        if let Ok(amount) = num.parse::<u64>() {
+            let duration = match unit {
+                's' if amount >= 10 => Some(Duration::from_secs(amount)),
+                'm' if amount >= 1 => Some(Duration::from_secs(amount * 60)),
+                'h' if amount >= 1 => Some(Duration::from_secs(amount * 3600)),
+                'd' if amount >= 1 => Some(Duration::from_secs(amount * 86400)),
+                _ => None,
+            };
+            if let Some(duration) = duration {
+                return Some(ScanSchedule::Interval(duration));
+            }
+        }
+    }
+    if let Some((hour, minute)) = daily_hhmm(text) {
+        return Some(ScanSchedule::Daily(hour, minute));
+    }
+    parse_cron(text).map(ScanSchedule::Cron)
+}
+
+/// 定时扫描取值是否合法（预设 + 自定义间隔 / 每天 HH:MM / cron）。
+pub fn valid_scan(value: &str) -> bool {
+    parse_scan(value).is_some()
+}
+
+fn cron_day_matches(spec: &CronSpec, time: chrono::DateTime<Local>) -> bool {
+    let dom_ok = spec.doms.contains(&time.day());
+    let dow_ok = spec
+        .dows
+        .contains(&time.weekday().num_days_from_sunday());
+    if spec.dom_any && spec.dow_any {
+        true
+    } else if spec.dom_any {
+        dow_ok
+    } else if spec.dow_any {
+        dom_ok
+    } else {
+        dom_ok || dow_ok
+    }
+}
+
+fn cron_matches(spec: &CronSpec, time: chrono::DateTime<Local>) -> bool {
+    spec.minutes.contains(&time.minute())
+        && spec.hours.contains(&time.hour())
+        && spec.months.contains(&time.month())
+        && cron_day_matches(spec, time)
+}
+
+/// 从下一分钟开始逐分钟查找下一个 cron 触发时刻，最多找 366 天。
+fn next_cron_at(spec: &CronSpec, now: chrono::DateTime<Local>) -> Option<chrono::DateTime<Local>> {
+    let mut time = now.with_second(0)?.with_nanosecond(0)? + chrono::Duration::minutes(1);
+    let limit = now + chrono::Duration::days(366);
+    while time <= limit {
+        if cron_matches(spec, time) {
+            return Some(time);
+        }
+        time += chrono::Duration::minutes(1);
+    }
+    None
+}
+
+/// 按“定时扫描”设置计算下一次扫描时间（本地时间）。
+pub fn next_scan_at(scan: &str, now: chrono::DateTime<Local>) -> chrono::DateTime<Local> {
+    match parse_scan(scan) {
+        Some(ScanSchedule::Interval(duration)) => {
+            now + chrono::Duration::from_std(duration).unwrap_or_else(|_| chrono::Duration::minutes(1))
+        }
+        Some(ScanSchedule::Daily(hour, minute)) => {
+            if let Some(today) =
+                Local.with_ymd_and_hms(now.year(), now.month(), now.day(), hour, minute, 0).single()
+            {
+                if today > now {
+                    return today;
+                }
+            }
+            let tomorrow = now.date_naive() + chrono::Duration::days(1);
+            Local
+                .with_ymd_and_hms(tomorrow.year(), tomorrow.month(), tomorrow.day(), hour, minute, 0)
+                .single()
+                .unwrap_or_else(|| now + chrono::Duration::hours(1))
+        }
+        Some(ScanSchedule::Cron(spec)) => {
+            next_cron_at(&spec, now).unwrap_or_else(|| now + chrono::Duration::minutes(1))
+        }
+        None => now + chrono::Duration::minutes(1),
+    }
+}
+
 /// 任务完成邮件提醒配置。网页版里 SMTP 部分是服务器全局配置，`to` / `keyword` 仅桌面版使用。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,6 +312,8 @@ pub struct EmailSettings {
     pub to: String,
     /// 只提醒任务名包含该关键词的任务；留空 = 全部
     pub keyword: String,
+    /// 定时扫描：30s / 1m / 2m / 5m / 10m / 15m / 30m / hourly / daily:HH:MM
+    pub scan: String,
 }
 
 impl Default for EmailSettings {
@@ -109,6 +328,7 @@ impl Default for EmailSettings {
             smtp_security: "ssl".to_string(),
             to: String::new(),
             keyword: String::new(),
+            scan: "1m".to_string(),
         }
     }
 }
@@ -126,6 +346,10 @@ impl EmailSettings {
         self.from = self.from.trim().to_string();
         self.to = self.to.trim().to_string();
         self.keyword = self.keyword.trim().to_string();
+        self.scan = self.scan.trim().to_string();
+        if !valid_scan(&self.scan) {
+            self.scan = "1m".to_string();
+        }
         let security = self.smtp_security.trim().to_lowercase();
         self.smtp_security = if ["ssl", "starttls", "none"].contains(&security.as_str()) {
             security
@@ -298,5 +522,47 @@ mod tests {
         assert!(!settings.email.matches_job("lyb-m564"));
         settings.email.keyword.clear();
         assert!(settings.email.matches_job("anything"));
+        assert_eq!(settings.email.scan, "1m");
+        settings.email.scan = "bogus".to_string();
+        settings.normalize();
+        assert_eq!(settings.email.scan, "1m");
+        settings.email.scan = "daily:09:30".to_string();
+        settings.normalize();
+        assert_eq!(settings.email.scan, "daily:09:30");
+        assert!(valid_scan("hourly"));
+        assert!(valid_scan("30s"));
+        assert!(!valid_scan("daily:25:00"));
+        assert_eq!(daily_hhmm("daily:08:05"), Some((8, 5)));
+        // 自定义间隔 / 每天 / cron
+        assert!(valid_scan("45s"));
+        assert!(valid_scan("3m"));
+        assert!(valid_scan("2h"));
+        assert!(valid_scan("1d"));
+        assert!(valid_scan("07:30"));
+        assert!(valid_scan("*/15 * * * *"));
+        assert!(valid_scan("0 8 * * 1-5"));
+        assert!(!valid_scan("5s"));
+        assert!(!valid_scan("0 0 0 0 0"));
+        assert!(!valid_scan("61 * * * *"));
+        assert!(!valid_scan("*/0 * * * *"));
+        let base = Local.with_ymd_and_hms(2026, 12, 29, 9, 7, 30).single().unwrap();
+        assert_eq!(next_scan_at("45s", base), base + chrono::Duration::seconds(45));
+        assert_eq!(next_scan_at("2h", base), base + chrono::Duration::hours(2));
+        assert_eq!(
+            next_scan_at("*/15 * * * *", base),
+            Local.with_ymd_and_hms(2026, 12, 29, 9, 15, 0).single().unwrap()
+        );
+        assert_eq!(
+            next_scan_at("0 8 * * *", base),
+            Local.with_ymd_and_hms(2026, 12, 30, 8, 0, 0).single().unwrap()
+        );
+        assert_eq!(
+            next_scan_at("30 9 * * 1-5", base),
+            Local.with_ymd_and_hms(2026, 12, 29, 9, 30, 0).single().unwrap()
+        );
+        assert_eq!(
+            next_scan_at("07:30", base),
+            Local.with_ymd_and_hms(2026, 12, 30, 7, 30, 0).single().unwrap()
+        );
     }
 }

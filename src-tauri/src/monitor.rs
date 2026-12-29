@@ -1,5 +1,4 @@
 use crate::config::{MonitorSettings, Settings};
-use crate::email;
 use crate::slurm::{self, HistoryRange, JobRow};
 use chrono::{Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -52,10 +51,6 @@ pub struct MonitorStatus {
     pub last_notified_at: Option<String>,
     pub last_finished: Vec<FinishedJob>,
     pub baseline_done: bool,
-    /// 最近一次任务结束邮件发送时间
-    pub last_email_at: Option<String>,
-    /// 最近一次邮件发送错误（为空表示正常）
-    pub last_email_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,13 +129,6 @@ struct Shared {
     settings: Arc<Mutex<Settings>>,
     state: Mutex<MonitorState>,
     state_path: PathBuf,
-    email_status: Mutex<EmailRuntime>,
-}
-
-#[derive(Default)]
-struct EmailRuntime {
-    last_sent_at: Option<String>,
-    last_error: Option<String>,
 }
 
 enum Command {
@@ -165,7 +153,6 @@ impl MonitorService {
             settings,
             state: Mutex::new(state),
             state_path,
-            email_status: Mutex::new(EmailRuntime::default()),
         });
         let (tx, rx) = mpsc::channel();
         let worker_shared = shared.clone();
@@ -213,12 +200,6 @@ impl MonitorService {
             .lock()
             .map(|state| state.clone())
             .unwrap_or_default();
-        let email_status = self
-            .shared
-            .email_status
-            .lock()
-            .map(|status| (status.last_sent_at.clone(), status.last_error.clone()))
-            .unwrap_or((None, None));
         MonitorStatus {
             enabled: settings.enabled,
             interval_minutes: settings.interval_minutes,
@@ -233,8 +214,6 @@ impl MonitorService {
             last_notified_at: state.last_notified_at,
             last_finished: state.last_finished,
             baseline_done: state.baseline_done,
-            last_email_at: email_status.0,
-            last_email_error: email_status.1,
         }
     }
 }
@@ -358,7 +337,6 @@ fn perform_check(shared: &Arc<Shared>) {
         .map(|settings| settings.clone())
         .unwrap_or_default();
     let monitor = settings.monitor.clone();
-    let email_settings = settings.email.clone();
     let mut query_settings = settings;
     query_settings.nodes = monitor.nodes.clone();
     let result = slurm::fetch_snapshot(&query_settings, HistoryRange::Days7);
@@ -374,44 +352,7 @@ fn perform_check(shared: &Arc<Shared>) {
             process_jobs(&mut state, &monitor, &snapshot.jobs, &completed_at, |title, lines| {
                 send_toast(&app, title, lines)
             });
-            // 本轮确实发出了通知时，按关键词给配置的收件邮箱发任务结束邮件。
-            let notified_now = state.last_notified_at.as_deref() == Some(completed_at.as_str());
-            let finished = state.last_finished.clone();
             drop(state);
-            if notified_now && email_settings.enabled {
-                let to = email::parse_recipients(&email_settings.to);
-                let matched: Vec<email::FinishedJobInfo> = finished
-                    .iter()
-                    .filter(|job| email_settings.matches_job(&job.job_name))
-                    .map(|job| email::FinishedJobInfo {
-                        job_id: job.job_id.clone(),
-                        job_name: job.job_name.clone(),
-                        state: job.state.clone(),
-                        nodes: job.nodes.clone(),
-                        exit_code: job.exit_code.clone(),
-                        elapsed: job.elapsed.clone(),
-                        end: job.end.clone(),
-                    })
-                    .collect();
-                if !to.is_empty() && !matched.is_empty() {
-                    let shared_for_mail = Arc::clone(shared);
-                    std::thread::spawn(move || {
-                        let result = email::send_finished_jobs(&email_settings, &to, &matched);
-                        if let Ok(mut guard) = shared_for_mail.email_status.lock() {
-                            match result {
-                                Ok(()) => {
-                                    guard.last_sent_at = Some(
-                                        Local::now()
-                                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                                    );
-                                    guard.last_error = None;
-                                }
-                                Err(error) => guard.last_error = Some(error),
-                            }
-                        }
-                    });
-                }
-            }
             save_state(shared);
         }
         Err(error) => {

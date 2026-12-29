@@ -50,6 +50,7 @@
       smtp_security: "ssl",
       to: "",
       keyword: "",
+      scan: "1m",
     },
     monitor: {
       enabled: true,
@@ -111,6 +112,29 @@
   let currentSettingsTab = "connection";
   let lastAutoRefreshAt = 0;
   let jobsRowHeight = 0;
+  // 邮件提醒定时扫描（cron 风格的可选列表）：间隔或每天固定时刻。
+  const EMAIL_SCAN_OPTIONS = [
+    { value: "30s", label: "每 30 秒" },
+    { value: "1m", label: "每 1 分钟" },
+    { value: "2m", label: "每 2 分钟" },
+    { value: "5m", label: "每 5 分钟" },
+    { value: "10m", label: "每 10 分钟" },
+    { value: "15m", label: "每 15 分钟" },
+    { value: "30m", label: "每 30 分钟" },
+    { value: "hourly", label: "每小时整点" },
+    { value: "daily:08:00", label: "每天 08:00" },
+    { value: "daily:09:00", label: "每天 09:00" },
+    { value: "daily:12:00", label: "每天 12:00" },
+    { value: "daily:18:00", label: "每天 18:00" },
+    { value: "daily:20:00", label: "每天 20:00" },
+    { value: "daily:22:00", label: "每天 22:00" },
+    { value: "custom", label: "自定义…" },
+  ];
+  let emailNextScanAt = 0;
+  let emailScanRunning = false;
+  let emailScanStatus = "";
+  let emailServerStatusText = "";
+  let emailStatusData = null;
   let usageResult = null;
   let usageLoading = false;
   let usageError = "";
@@ -175,7 +199,14 @@
       emailKeyword: $id("setting-email-keyword"),
       emailTest: $id("setting-email-test"),
       emailStatus: $id("setting-email-status"),
-      emailSubscriptions: $id("setting-email-subscriptions"),
+      emailStatusCard: $id("setting-email-status-card"),
+      emailEnabledLabel: $id("setting-email-enabled-label"),
+      emailScan: $id("setting-email-scan"),
+      emailScanCustom: $id("setting-email-scan-custom"),
+      emailScanLabel: $id("setting-email-scan-label"),
+      emailAdmin: $id("setting-email-admin"),
+      emailAdminTitle: $id("setting-email-admin-title"),
+      emailAdminHint: $id("setting-email-admin-hint"),
       emailHint: $id("setting-email-hint"),
       schedulerStatusCard: $id("scheduler-status-card"),
       schedulerInterval: $id("scheduler-interval"),
@@ -774,37 +805,66 @@
       const half = (spanHours * 3600 * 1000) / 2;
       return { start: now - half, end: now + half };
     }
-    // 自适应：以运行中任务的开始 → 现在为主体，未来只留少量提前量。
-    // 时限可能是 7 天，不能拿“开始 + 时限”去撑窗口，否则“现在”会被挤出画面。
+    // 自适应：从最早开始 → 最晚的预计结束（开始 + 时限）；未来很长时由 makeTimelineScale 做对数压缩。
     let minStart = now;
+    let maxEnd = now;
     let hasRunning = false;
     for (const job of jobs) {
       if (stateRank(job.state) !== 0) continue;
       const start = parseTimeMs(job.start);
       if (start === null || start > now) continue;
       minStart = Math.min(minStart, start);
+      const limit = parseLimitMs(job.time_limit);
+      if (limit) maxEnd = Math.max(maxEnd, start + limit);
       hasRunning = true;
     }
     if (!hasRunning) {
       return { start: now - 3 * 3600 * 1000, end: now + 3 * 3600 * 1000 };
     }
-    const pad = Math.max(15 * 60 * 1000, (now - minStart) * 0.05);
+    const pad = Math.max(15 * 60 * 1000, (maxEnd - minStart) * 0.04);
     let start = minStart - pad;
-    let end = now + pad;
-    const maxSpan = 48 * 3600 * 1000;
+    let end = Math.max(maxEnd, now) + pad;
+    const maxSpan = 14 * 24 * 3600 * 1000;
     if (end - start > maxSpan) {
-      start = now - 46 * 3600 * 1000;
-      end = now + 2 * 3600 * 1000;
+      start = now - Math.min(now - start, maxSpan * 0.4);
+      end = start + maxSpan;
     }
     return { start, end };
   }
 
-  function timelineTickStep(spanMs) {
-    const steps = [15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880].map((minutes) => minutes * 60000);
-    for (const step of steps) {
-      if (spanMs / step <= 7) return step;
+  // 时间 → 横向位置（0..1）。窗口跨度大（未来明显长于过去）时，未来段用对数压缩，
+  // 这样正在运行的部分不会被 7 天后的结束时间挤成一条线。
+  function makeTimelineScale(start, now, end) {
+    const span = Math.max(1, end - start);
+    const pastSpan = Math.max(1, now - start);
+    const futureSpan = Math.max(1, end - now);
+    const pastShare = pastSpan / span;
+    const compressed = futureSpan > pastSpan * 2;
+    if (!compressed) {
+      return {
+        compressed: false,
+        x: (ms) => Math.max(0, Math.min(1, (ms - start) / span)),
+        t: (fraction) => start + fraction * span,
+      };
     }
-    return steps[steps.length - 1];
+    const pastWidth = Math.max(0.35, pastShare);
+    const k = 4;
+    const norm = Math.log1p(k);
+    return {
+      compressed: true,
+      x: (ms) => {
+        if (ms <= now) {
+          return Math.max(0, Math.min(pastWidth, ((ms - start) / pastSpan) * pastWidth));
+        }
+        const u = Math.max(0, Math.min(1, (ms - now) / futureSpan));
+        return pastWidth + (1 - pastWidth) * (Math.log1p(k * u) / norm);
+      },
+      t: (fraction) => {
+        if (fraction <= pastWidth) return start + (fraction / pastWidth) * pastSpan;
+        const v = Math.max(0, Math.min(1, (fraction - pastWidth) / (1 - pastWidth)));
+        return now + (Math.expm1(v * norm) / k) * futureSpan;
+      },
+    };
   }
 
   function renderTimeline() {
@@ -816,7 +876,8 @@
     const start = windowRange.start;
     const end = windowRange.end;
     const span = Math.max(1, end - start);
-    const pct = (ms) => Math.max(0, Math.min(100, ((ms - start) / span) * 100));
+    const scale = makeTimelineScale(start, now, end);
+    const pct = (ms) => scale.x(ms) * 100;
 
     const wrap = make("div", "timeline");
     const head = make("div", "timeline-head");
@@ -826,7 +887,7 @@
       make(
         "div",
         "timeline-sub",
-        `现在 ${formatDayClock(now)} · 窗口 ${formatDayClock(start)} → ${formatDayClock(end)}`,
+        `现在 ${formatDayClock(now)} · 窗口 ${formatDayClock(start)} → ${formatDayClock(end)}${scale.compressed ? " · 未来按对数压缩" : ""}`,
       ),
     );
     head.append(titleWrap);
@@ -847,12 +908,15 @@
     const axis = make("div", "timeline-axis");
     axis.append(make("div", "timeline-axis-label", "运行中的任务"));
     const axisTrack = make("div", "timeline-axis-track");
-    const step = timelineTickStep(span);
-    const firstTick = Math.ceil(start / step) * step;
-    for (let tick = firstTick; tick <= end; tick += step) {
-      const tickEl = make("div", "timeline-tick", formatClock(tick));
-      tickEl.style.left = `${pct(tick)}%`;
-      tickEl.title = formatDayClock(tick);
+    // 刻度位置均分（压缩模式下对应非均匀时间），标签不会互相挤压。
+    const tickCount = 6;
+    const tickLabel = span <= 12 * 3600 * 1000 ? formatClock : formatDayClock;
+    for (let index = 0; index < tickCount; index += 1) {
+      const fraction = (index + 0.5) / tickCount;
+      const tickMs = scale.t(fraction);
+      const tickEl = make("div", "timeline-tick", tickLabel(tickMs));
+      tickEl.style.left = `${fraction * 100}%`;
+      tickEl.title = formatDayClock(tickMs);
       axisTrack.append(tickEl);
     }
     const nowLabel = make("div", "timeline-now-label", `现在 ${formatClock(now)}`);
@@ -882,7 +946,8 @@
       const startMs = parseTimeMs(job.start);
       if (startMs === null) continue;
       const limit = parseLimitMs(job.time_limit);
-      const planEnd = limit && startMs + limit > now ? startMs + limit : null;
+      const limitEnd = limit ? startMs + limit : null;
+      const planEnd = limitEnd !== null && limitEnd > now ? limitEnd : null;
       const solidEnd = Math.min(now, end);
       const solidStart = Math.max(startMs, start);
       const row = make("div", "timeline-row");
@@ -892,7 +957,14 @@
         make(
           "div",
           "timeline-row-meta",
-          `#${job.id || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU · 已用 ${job.elapsed || "-"}`,
+          `#${job.id || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU`,
+        ),
+      );
+      label.append(
+        make(
+          "div",
+          "timeline-row-time",
+          `已用 ${job.elapsed || "-"}${limitEnd !== null ? " · 预计结束 " + formatDayClock(limitEnd) : ""}`,
         ),
       );
       row.append(label);
@@ -901,9 +973,11 @@
         const bar = make("button", `timeline-bar ${stateClass(job.state)}`);
         bar.type = "button";
         bar.dataset.jobId = job.id;
-        bar.style.left = `${pct(solidStart)}%`;
-        bar.style.width = `${Math.max(0.4, pct(solidEnd) - pct(solidStart))}%`;
-        bar.title = `${job.name || ""} #${job.id || ""}\n状态 ${job.state || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU\n开始 ${job.start || "-"} · 已用 ${job.elapsed || "-"}${job.time_limit ? " / 时限 " + job.time_limit : ""}`;
+        const left = pct(solidStart);
+        const right = pct(solidEnd);
+        bar.style.left = `${left}%`;
+        bar.style.width = `${Math.max(0.5, right - left)}%`;
+        bar.title = `${job.name || ""} #${job.id || ""}\n状态 ${job.state || "-"} · ${job.nodes || "待分配"} · ${job.gpus || 0} GPU\n开始 ${job.start || "-"} · 已用 ${job.elapsed || "-"}${job.time_limit ? " / 时限 " + job.time_limit : ""}${limitEnd !== null ? "\n预计结束 " + formatDayClock(limitEnd) : ""}`;
         bar.append(make("span", "timeline-bar-text", job.name || job.id || "-"));
         track.append(bar);
       }
@@ -912,8 +986,10 @@
         const planStop = Math.min(planEnd, end);
         if (planStop > planStart) {
           const plan = make("div", "timeline-bar-plan");
-          plan.style.left = `${pct(planStart)}%`;
-          plan.style.width = `${Math.max(0.4, pct(planStop) - pct(planStart))}%`;
+          const left = pct(planStart);
+          const right = pct(planStop);
+          plan.style.left = `${left}%`;
+          plan.style.width = `${Math.max(0.5, right - left)}%`;
           plan.title = `预计运行到 ${formatDayClock(planEnd)}（时限 ${job.time_limit}）`;
           track.append(plan);
         }
@@ -1454,6 +1530,7 @@
       els.settingCacheDirPick.classList.add("hidden");
     }
     const email = settings.email || DEFAULT_SETTINGS.email;
+    populateEmailScanOptions();
     els.emailEnabled.checked = Boolean(email.enabled);
     els.emailHost.value = email.smtp_host || "";
     els.emailPort.value = email.smtp_port || 465;
@@ -1466,9 +1543,35 @@
     els.emailFrom.value = email.from || "";
     els.emailTo.value = email.to || "";
     els.emailKeyword.value = email.keyword || "";
-    els.emailHint.textContent = window.__TYSON_WEB__
-      ? "网页版：SMTP 配置为服务器共用；收件邮箱与关键词只保存在当前浏览器并自动注册订阅，任务结束时由服务器发信（浏览器关闭也能收到）。留空关键词 = 所有任务。填好后先“保存并应用”，再发测试邮件。"
-      : "桌面版：收件邮箱与关键词保存在本机设置，任务结束由“定时提醒”后台监控发信（默认每 20 分钟检查一次，可在“定时提醒”里调小；关闭窗口后在系统托盘继续运行）。填好后先“保存并应用”，再发测试邮件。";
+    if (els.emailScan) {
+      const scanValue = email.scan || "1m";
+      const isPreset = EMAIL_SCAN_OPTIONS.some((option) => option.value === scanValue);
+      els.emailScan.value = isPreset ? scanValue : "custom";
+      if (els.emailScanCustom) els.emailScanCustom.value = isPreset ? "" : scanValue;
+      toggleEmailScanCustom();
+    }
+    if (window.__TYSON_WEB__) {
+      if (els.emailEnabledLabel) els.emailEnabledLabel.textContent = "开启我的邮件提醒（仅本浏览器）";
+      // 网页版：发件邮箱由管理员在服务器环境变量里配置，界面不暴露。
+      if (els.emailAdmin) els.emailAdmin.classList.add("hidden");
+      if (els.emailScanLabel) els.emailScanLabel.classList.remove("hidden");
+      if (els.emailScan) els.emailScan.classList.remove("hidden");
+      els.emailHint.textContent =
+        "网页版：管理员统一配置发件邮箱；你的收件邮箱只保存在本浏览器（localStorage）。请保持本页面开启，浏览器按所选时间扫描任务状态，任务结束时由管理员邮箱发信（关闭页面后不再发送）。";
+    } else {
+      if (els.emailEnabledLabel) els.emailEnabledLabel.textContent = "启用邮件提醒";
+      if (els.emailAdmin) els.emailAdmin.classList.remove("hidden");
+      if (els.emailScanLabel) els.emailScanLabel.classList.remove("hidden");
+      if (els.emailScan) els.emailScan.classList.remove("hidden");
+      if (els.emailAdminTitle) els.emailAdminTitle.textContent = "发件邮箱（SMTP）";
+      if (els.emailAdminHint) {
+        els.emailAdminHint.textContent =
+          "QQ/163 邮箱需开启 SMTP 并生成授权码（不是登录密码）。桌面版保存在本机设置。";
+      }
+      if (els.emailAdmin) els.emailAdmin.open = !email.has_password;
+      els.emailHint.textContent =
+        "桌面版：邮件提醒与 Windows 通知是两套独立机制——这里按所选“定时扫描”由本机后台扫描任务并发邮件（关闭窗口后在托盘继续运行）；Windows 通知请在“定时提醒”页单独设置。";
+    }
     settingsSelectedNodes = new Set(settings.nodes || []);
     settingsNodeQuery = "";
     if (els.settingNodeSearch) els.settingNodeSearch.value = "";
@@ -1496,45 +1599,453 @@
     if (tab === "nodes" || tab === "scheduler") loadAvailableNodes();
   }
 
-  function renderEmailSubscriptions(list) {
-    if (!els.emailSubscriptions) return;
-    if (!Array.isArray(list) || !list.length) {
-      els.emailSubscriptions.textContent = "还没有人订阅邮件提醒。";
-      return;
+  function populateEmailScanOptions() {
+    if (!els.emailScan || els.emailScan.options.length) return;
+    for (const option of EMAIL_SCAN_OPTIONS) {
+      const element = document.createElement("option");
+      element.value = option.value;
+      element.textContent = option.label;
+      els.emailScan.append(element);
     }
-    const parts = list.map(
-      (item) => `${item.email}（${item.keyword ? "关键词 " + item.keyword : "全部任务"}）`,
+  }
+
+  function toggleEmailScanCustom() {
+    if (!els.emailScan || !els.emailScanCustom) return;
+    const custom = els.emailScan.value === "custom";
+    els.emailScanCustom.classList.toggle("hidden", !custom);
+    if (custom) els.emailScanCustom.focus();
+  }
+
+  // 解析 cron 单段：支持 *、*/n、a-b、a-b/n、a,b,c、n；周 0=周日（7 也当周日）。
+  function parseCronField(text, min, max, isDow) {
+    const values = [];
+    for (const raw of String(text).split(",")) {
+      const part = raw.trim();
+      if (!part) return null;
+      let rangePart = part;
+      let step = 1;
+      if (part.includes("/")) {
+        const pieces = part.split("/");
+        if (pieces.length !== 2) return null;
+        rangePart = pieces[0];
+        step = Number(pieces[1]);
+        if (!Number.isInteger(step) || step <= 0) return null;
+      }
+      let start;
+      let end;
+      if (rangePart === "*") {
+        start = min;
+        end = max;
+      } else if (rangePart.includes("-")) {
+        const pieces = rangePart.split("-");
+        if (pieces.length !== 2) return null;
+        let a = Number(pieces[0]);
+        let b = Number(pieces[1]);
+        if (isDow && b === 7) b = 6;
+        if (!Number.isInteger(a) || !Number.isInteger(b) || a > b || a < min || b > max) return null;
+        start = a;
+        end = b;
+      } else {
+        let n = Number(rangePart);
+        if (isDow && n === 7) n = 0;
+        if (!Number.isInteger(n) || n < min || n > max) return null;
+        start = n;
+        end = part.includes("/") ? max : n;
+      }
+      for (let value = start; value <= end; value += step) values.push(value);
+    }
+    if (!values.length) return null;
+    return Array.from(new Set(values)).sort((x, y) => x - y);
+  }
+
+  function parseCron(text) {
+    const fields = String(text).trim().split(/\s+/);
+    if (fields.length !== 5) return null;
+    const minutes = parseCronField(fields[0], 0, 59, false);
+    const hours = parseCronField(fields[1], 0, 23, false);
+    const doms = parseCronField(fields[2], 1, 31, false);
+    const months = parseCronField(fields[3], 1, 12, false);
+    const dows = parseCronField(fields[4], 0, 6, true);
+    if (!minutes || !hours || !doms || !months || !dows) return null;
+    return {
+      minutes,
+      hours,
+      doms,
+      months,
+      dows,
+      domAny: fields[2] === "*",
+      dowAny: fields[4] === "*",
+    };
+  }
+
+  function cronDayMatches(spec, date) {
+    const domOk = spec.doms.includes(date.getDate());
+    const dowOk = spec.dows.includes(date.getDay());
+    if (spec.domAny && spec.dowAny) return true;
+    if (spec.domAny) return dowOk;
+    if (spec.dowAny) return domOk;
+    return domOk || dowOk;
+  }
+
+  function nextCronAt(spec, now) {
+    const t = new Date(now);
+    t.setSeconds(0, 0);
+    t.setMinutes(t.getMinutes() + 1);
+    const limit = now + 366 * 24 * 3600 * 1000;
+    let guard = 0;
+    while (t.getTime() <= limit && guard < 600000) {
+      guard += 1;
+      if (!spec.months.includes(t.getMonth() + 1)) {
+        t.setMonth(t.getMonth() + 1, 1);
+        t.setHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!cronDayMatches(spec, t)) {
+        t.setDate(t.getDate() + 1);
+        t.setHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!spec.hours.includes(t.getHours())) {
+        t.setHours(t.getHours() + 1, 0, 0, 0);
+        continue;
+      }
+      if (!spec.minutes.includes(t.getMinutes())) {
+        t.setMinutes(t.getMinutes() + 1, 0, 0);
+        continue;
+      }
+      return t.getTime();
+    }
+    return null;
+  }
+
+  // 解析“定时扫描”设置：间隔（s/m/h/d）、每天 HH:MM / daily:HH:MM、hourly、5 段 cron。
+  function parseScanValue(value) {
+    const text = String(value || "").trim();
+    if (!text) return null;
+    if (text === "hourly") {
+      const spec = parseCron("0 * * * *");
+      return spec ? { type: "cron", spec } : null;
+    }
+    const interval = text.match(/^(\d+)([smhd])$/);
+    if (interval) {
+      const amount = Number(interval[1]);
+      const unit = interval[2];
+      const factor = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[unit];
+      if (unit === "s" && amount < 10) return null;
+      if (amount < 1) return null;
+      return { type: "interval", ms: amount * factor };
+    }
+    const daily = text.match(/^(?:daily:)?(\d{1,2}):(\d{2})$/);
+    if (daily) {
+      const hour = Number(daily[1]);
+      const minute = Number(daily[2]);
+      if (hour < 24 && minute < 60) return { type: "daily", hour, minute };
+      return null;
+    }
+    const spec = parseCron(text);
+    if (spec) return { type: "cron", spec };
+    return null;
+  }
+
+  function nextEmailScanAt(scan, now) {
+    const parsed = parseScanValue(scan);
+    if (!parsed) return now + 60000;
+    if (parsed.type === "interval") return now + parsed.ms;
+    if (parsed.type === "daily") {
+      const date = new Date(now);
+      date.setHours(parsed.hour, parsed.minute, 0, 0);
+      if (date.getTime() <= now) date.setDate(date.getDate() + 1);
+      return date.getTime();
+    }
+    if (parsed.type === "cron") {
+      return nextCronAt(parsed.spec, now) || now + 60000;
+    }
+    return now + 60000;
+  }
+
+  function renderEmailStatusLine() {
+    if (!els.emailStatus) return;
+    const parts = [];
+    if (emailServerStatusText) parts.push(emailServerStatusText);
+    if (emailScanStatus) parts.push(emailScanStatus);
+    els.emailStatus.textContent = parts.join(" · ");
+  }
+
+  function emailResultLabel(status) {
+    switch (status && status.last_result) {
+      case "idle":
+        return "尚未扫描";
+      case "baseline":
+        return "已建立基线（不补发历史）";
+      case "success":
+        return "扫描正常，无新结束任务";
+      case "notified":
+        return "已发送通知";
+      case "error":
+        return "出错";
+      default:
+        return (status && status.last_result) || "尚未扫描";
+    }
+  }
+
+  function formatScanLabel(scan) {
+    const value = String(scan || "1m");
+    const preset = EMAIL_SCAN_OPTIONS.find((option) => option.value === value);
+    if (preset) return preset.label;
+    const interval = value.match(/^(\d+)([smhd])$/);
+    if (interval) {
+      const unit = { s: "秒", m: "分钟", h: "小时", d: "天" }[interval[2]];
+      return `每 ${interval[1]} ${unit}`;
+    }
+    const daily = value.match(/^(?:daily:)?(\d{1,2}):(\d{2})$/);
+    if (daily) return `每天 ${String(daily[1]).padStart(2, "0")}:${daily[2]}`;
+    return `cron：${value}`;
+  }
+
+  function renderEmailStatusCard() {
+    if (!els.emailStatusCard) return;
+    clear(els.emailStatusCard);
+    const email = (state.settings && state.settings.email) || {};
+    const data = emailStatusData || {};
+    const enabled = Boolean(email.enabled);
+    const head = make("div", "scheduler-status-head");
+    head.append(make("span", "scheduler-task-name", "邮件提醒"));
+    let badgeClass = "paused";
+    let badgeLabel = "未启用";
+    if (enabled && !data.smtp_configured) {
+      badgeClass = "missing";
+      badgeLabel = "发件邮箱未配置";
+    } else if (enabled) {
+      badgeClass = "enabled";
+      badgeLabel = "已启用";
+    }
+    head.append(make("span", `scheduler-state-badge ${badgeClass}`, badgeLabel));
+    els.emailStatusCard.append(head);
+
+    const grid = make("div", "scheduler-status-grid");
+    const add = (label, value) => {
+      grid.append(
+        make("div", "scheduler-status-label", label),
+        make("div", "scheduler-status-value", value),
+      );
+    };
+    const nextScan = data.next_scan_at
+      ? formatMonitorTime(data.next_scan_at)
+      : enabled
+        ? "即将扫描"
+        : "已关闭";
+    add("下次扫描", enabled ? nextScan : "已关闭");
+    add("上次扫描", formatMonitorTime(data.last_scan_at));
+    add("上次结果", emailResultLabel(data));
+    if (data.last_error) add("错误信息", data.last_error);
+    const total = Number(data.active_total) || 0;
+    const matched = Number(data.active_matched) || 0;
+    const keyword = String(email.keyword || "").trim();
+    add(
+      "当前活动",
+      `${total} 个运行中任务${keyword ? `（符合关键词 ${matched} 个）` : ""}`,
     );
-    els.emailSubscriptions.textContent = `当前订阅：${parts.join("；")}`;
+    add("上次发信", data.last_sent_at ? formatMonitorTime(data.last_sent_at) : "尚未发信");
+    add("扫描间隔", formatScanLabel(email.scan));
+    add("任务名关键词", keyword || "全部任务");
+    add("收件邮箱", String(email.to || "").trim() || "未填写");
+    add(
+      "发件邮箱",
+      data.smtp_user
+        ? `${data.smtp_user}${data.smtp_host ? "（" + data.smtp_host + "）" : ""}`
+        : "未配置",
+    );
+    els.emailStatusCard.append(grid);
+
+    const finished = Array.isArray(data.last_finished) ? data.last_finished : [];
+    if (finished.length) {
+      const box = make("div", "scheduler-finished");
+      box.append(make("div", "scheduler-finished-title", `上次通知任务（${finished.length} 个）`));
+      for (const job of finished.slice(0, 4)) {
+        box.append(
+          make(
+            "div",
+            "scheduler-finished-item",
+            `${job.job_id} · ${job.job_name} · ${job.state} · ${job.nodes} · exit ${job.exit_code}`,
+          ),
+        );
+      }
+      if (finished.length > 4) {
+        box.append(make("div", "scheduler-finished-more", `另有 ${finished.length - 4} 个任务`));
+      }
+      els.emailStatusCard.append(box);
+    }
   }
 
   async function refreshEmailStatus() {
     if (!invoke || !els.emailStatus) return;
     try {
+      const status = (await invoke("get_email_status")) || {};
+      const data = { ...status };
       if (window.__TYSON_WEB__) {
-        const data = await invoke("get_email_subscriptions");
-        const status = (data && data.status) || {};
-        renderEmailSubscriptions((data && data.subscriptions) || []);
-        if (status.last_error) {
-          els.emailStatus.textContent = `最近邮件错误：${status.last_error}`;
-        } else if (status.last_sent_at) {
-          els.emailStatus.textContent = `最近发信：${status.last_sent_at}`;
-        } else {
-          els.emailStatus.textContent = status.enabled ? "尚未发送过邮件" : "邮件提醒未启用";
+        let scanState = {};
+        try {
+          scanState = JSON.parse(localStorage.getItem("tyson-web-email-scan-v1") || "{}") || {};
+        } catch (_error) {
+          scanState = {};
         }
-      } else {
-        const status = await invoke("get_monitor_status");
-        if (els.emailSubscriptions) els.emailSubscriptions.textContent = "";
-        if (status.last_email_error) {
-          els.emailStatus.textContent = `最近邮件错误：${status.last_email_error}`;
-        } else if (status.last_email_at) {
-          els.emailStatus.textContent = `最近发信：${status.last_email_at}`;
-        } else {
-          els.emailStatus.textContent = "尚未发送过邮件";
+        const lastScanAt = Number(scanState.lastScanAt) || 0;
+        data.last_scan_at = lastScanAt ? new Date(lastScanAt).toISOString() : null;
+        data.last_result = scanState.lastResult || "idle";
+        data.active_total = Number(scanState.activeTotal) || 0;
+        data.active_matched = Number(scanState.activeMatched) || 0;
+        data.last_finished = Array.isArray(scanState.lastFinished) ? scanState.lastFinished : [];
+        data.next_scan_at = emailNextScanAt ? new Date(emailNextScanAt).toISOString() : null;
+        if (!data.last_sent_at && scanState.lastSentAt) {
+          data.last_sent_at = new Date(Number(scanState.lastSentAt)).toISOString();
         }
       }
+      emailStatusData = data;
+      if (data.last_error) {
+        emailServerStatusText = `最近邮件错误：${data.last_error}`;
+      } else if (data.last_sent_at) {
+        emailServerStatusText = `最近发信：${formatMonitorTime(data.last_sent_at)}`;
+      } else if (data.smtp_configured) {
+        emailServerStatusText = "发件邮箱已配置";
+      } else {
+        emailServerStatusText = window.__TYSON_WEB__
+          ? "管理员尚未配置发件邮箱（SMTP）"
+          : "尚未配置发件邮箱（SMTP）";
+      }
+      if (!window.__TYSON_WEB__) {
+        emailScanStatus = "";
+      }
     } catch (error) {
-      els.emailStatus.textContent = `读取邮件状态失败：${errText(error)}`;
+      emailServerStatusText = `读取邮件状态失败：${errText(error)}`;
+    }
+    renderEmailStatusLine();
+    renderEmailStatusCard();
+  }
+
+  // —— 网页版：客户端定时扫描任务状态，发现结束任务后请求管理员邮箱发信 ——
+  async function runEmailScan() {
+    if (!invoke || !window.__TYSON_WEB__ || emailScanRunning) return;
+    const email = (state.settings && state.settings.email) || {};
+    if (!email.enabled || !email.to) return;
+    emailScanRunning = true;
+    try {
+      const scanKey = "tyson-web-email-scan-v1";
+      let scanState = {};
+      try {
+        scanState = JSON.parse(localStorage.getItem(scanKey) || "{}") || {};
+      } catch (_error) {
+        scanState = {};
+      }
+      const now = Date.now();
+      const lastScanAt = Number(scanState.lastScanAt) || 0;
+      const previousIds = Array.isArray(scanState.activeIds) ? scanState.activeIds : null;
+      const notified = Array.isArray(scanState.notified) ? scanState.notified : [];
+      const active = await invoke("fetch_snapshot", { range: "active" });
+      const activeJobs = (active && active.jobs) || [];
+      const activeIds = activeJobs.map((job) => job.id);
+      const runningJobs = activeJobs.filter((job) => stateRank(job.state) === 0);
+      const activeTotal = runningJobs.length;
+      const keywordLc = String(email.keyword || "").trim().toLowerCase();
+      const activeMatched = runningJobs.filter(
+        (job) => !keywordLc || String(job.name || "").toLowerCase().includes(keywordLc),
+      ).length;
+      const activeSet = new Set(activeIds);
+      const newlyNotified = [];
+      // 首次扫描或离开超过 6 小时：只建立基线，不补发历史任务。
+      const canNotify = previousIds !== null && lastScanAt > 0 && now - lastScanAt <= 6 * 3600 * 1000;
+      if (canNotify) {
+        const vanished = previousIds.filter((id) => !activeSet.has(id));
+        if (vanished.length) {
+          const recent = await invoke("fetch_snapshot", { range: "24h" });
+          const rows = (recent && recent.jobs) || [];
+          const keyword = String(email.keyword || "").trim().toLowerCase();
+          for (const row of rows) {
+            if (!vanished.includes(row.id)) continue;
+            if (!isTerminalState(row.state)) continue;
+            if (keyword && !String(row.name || "").toLowerCase().includes(keyword)) continue;
+            const endMs = parseTimeMs(row.end);
+            if (endMs !== null && endMs < lastScanAt - 5 * 60 * 1000) continue;
+            const key = `${row.id}|${row.end}|${baseState(row.state)}`;
+            if (notified.includes(key)) continue;
+            if (newlyNotified.some((item) => item.key === key)) continue;
+            newlyNotified.push({
+              id: row.id,
+              key,
+              info: {
+                job_id: row.id,
+                job_name: row.name || "",
+                state: baseState(row.state),
+                nodes: row.nodes || "",
+                exit_code: row.exit_code || "",
+                elapsed: row.elapsed || "",
+                end: row.end || "",
+              },
+            });
+          }
+        }
+      }
+      let nextActiveIds = activeIds;
+      let sendError = "";
+      let sentNow = false;
+      if (newlyNotified.length) {
+        try {
+          await invoke("notify_job_finished", {
+            email: email.to,
+            jobIds: newlyNotified.map((item) => item.id),
+          });
+          for (const item of newlyNotified) notified.push(item.key);
+          sentNow = true;
+        } catch (error) {
+          sendError = errText(error);
+          // 发送失败：保留旧基线，下次扫描重试这些任务。
+          nextActiveIds = Array.from(new Set([...(previousIds || []), ...activeIds]));
+        }
+      }
+      const lastFinished = sentNow ? newlyNotified.map((item) => item.info) : scanState.lastFinished || [];
+      const lastResult = sendError
+        ? "error"
+        : sentNow
+          ? "notified"
+          : !canNotify
+            ? "baseline"
+            : "success";
+      const nextState = {
+        lastScanAt: now,
+        activeIds: nextActiveIds,
+        notified: notified.slice(-300),
+        activeTotal,
+        activeMatched,
+        lastResult,
+        lastFinished: Array.isArray(lastFinished) ? lastFinished.slice(-30) : [],
+        lastSentAt: sentNow ? now : scanState.lastSentAt || null,
+      };
+      try {
+        localStorage.setItem(scanKey, JSON.stringify(nextState));
+      } catch (_error) {
+        /* localStorage 不可用时仅本次会话内去重 */
+      }
+      emailScanStatus = sendError
+        ? `邮件发送失败：${sendError}`
+        : `上次扫描 ${formatClock(now)}${newlyNotified.length ? ` · 已通知 ${newlyNotified.length} 个任务` : ""}`;
+      renderEmailStatusLine();
+      refreshEmailStatus();
+    } catch (error) {
+      emailScanStatus = `扫描失败：${errText(error)}`;
+      renderEmailStatusLine();
+    } finally {
+      emailScanRunning = false;
+    }
+  }
+
+  function emailSchedulerTick() {
+    if (!window.__TYSON_WEB__ || !invoke) return;
+    const email = (state.settings && state.settings.email) || {};
+    if (!email.enabled || !email.to) return;
+    const now = Date.now();
+    if (!emailNextScanAt) emailNextScanAt = nextEmailScanAt(email.scan, now);
+    if (now >= emailNextScanAt) {
+      emailNextScanAt = nextEmailScanAt(email.scan, now);
+      runEmailScan();
     }
   }
 
@@ -1614,7 +2125,18 @@
       from: els.emailFrom.value.trim(),
       to: els.emailTo.value.trim(),
       keyword: els.emailKeyword.value.trim(),
+      scan: (els.emailScan && els.emailScan.value) || "1m",
     };
+    let scanValue = (els.emailScan && els.emailScan.value) || "1m";
+    if (scanValue === "custom") {
+      const custom = (els.emailScanCustom && els.emailScanCustom.value.trim()) || "";
+      if (!custom || !parseScanValue(custom)) {
+        showSettingsError("自定义定时格式不正确：可用 45s / 3m / 2h / 1d / 07:30，或 5 段 cron（如 */15 * * * *、0 8 * * 1-5）。");
+        return;
+      }
+      scanValue = custom;
+    }
+    email.scan = scanValue;
     const emailAddresses = email.to.split(/[,;\s]+/).filter(Boolean);
     const emailLooksValid = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
     const monitorMinutes = Number(els.schedulerInterval.value);
@@ -1669,7 +2191,11 @@
       showSettingsError("收件邮箱格式不正确。");
       return;
     }
-    if (email.enabled) {
+    if (window.__TYSON_WEB__ && email.enabled && !emailAddresses.length) {
+      showSettingsError("开启邮件提醒前请填写收件邮箱。");
+      return;
+    }
+    if (!window.__TYSON_WEB__ && email.enabled) {
       if (!email.smtp_host) {
         showSettingsError("请填写 SMTP 服务器（例如 smtp.qq.com）。");
         return;
@@ -1737,6 +2263,7 @@
       };
       state.autoRefresh = autoEnabled;
       lastAutoRefreshAt = Date.now();
+      emailNextScanAt = 0;
       state.nodeFilter = ALL_NODES;
       schedulerStatus = status;
       schedulerDraftDirty = false;
@@ -2340,6 +2867,9 @@
     if (els.emailTest) {
       els.emailTest.addEventListener("click", sendTestEmail);
     }
+    if (els.emailScan) {
+      els.emailScan.addEventListener("change", toggleEmailScanCustom);
+    }
     if (els.settingCacheDirPick) {
       els.settingCacheDirPick.addEventListener("click", async () => {
         if (!invoke || window.__TYSON_WEB__) return;
@@ -2535,6 +3065,8 @@
     lastAutoRefreshAt = Date.now();
     loadAvailableNodes();
     connectSnapshotStream();
+    populateEmailScanOptions();
+    setInterval(emailSchedulerTick, 5000);
     setInterval(() => {
       if (!state.autoRefresh || state.loadingSnapshot) return;
       const seconds =

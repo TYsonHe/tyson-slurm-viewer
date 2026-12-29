@@ -38,28 +38,15 @@ struct AppState {
     cache: cache::Cache,
     cache_interval: u64,
     email_runtime: Mutex<EmailRuntime>,
-    /// 上一轮完整刷新看到的活跃任务，用于判断“刚结束”的任务。
-    active_baseline: Mutex<Vec<slurm::JobRow>>,
 }
 
-/// 邮件提醒运行状态：最近发送时间、最近错误、最近测试时间。
+/// 邮件提醒运行状态：最近发送时间、最近错误、最近测试/通知时间。
 #[derive(Default)]
 struct EmailRuntime {
     last_sent_at: Option<String>,
     last_error: Option<String>,
     last_test_at: Option<u64>,
-    last_check_at: Option<String>,
-    last_finished_count: usize,
-}
-
-/// 网页版每个用户的邮件订阅（邮箱 + 任务名关键词），存服务器数据目录，浏览器关闭也能发信。
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct EmailSubscription {
-    email: String,
-    #[serde(default)]
-    keyword: String,
-    #[serde(default)]
-    created_at: String,
+    last_notify_at: Option<u64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -150,8 +137,6 @@ fn refresh_snapshots(state: &Arc<AppState>, settings: &Settings) -> Vec<String> 
         return Vec::new();
     }
     let mut active_jobs = Vec::new();
-    let mut new_active_jobs: Vec<slurm::JobRow> = Vec::new();
-    let mut active_ok = false;
     for (key, range) in [
         ("active", slurm::HistoryRange::ActiveOnly),
         ("24h", slurm::HistoryRange::Hours24),
@@ -161,8 +146,6 @@ fn refresh_snapshots(state: &Arc<AppState>, settings: &Settings) -> Vec<String> 
             Ok(snapshot) => {
                 if key == "active" {
                     active_jobs = snapshot.jobs.iter().map(|job| job.id.clone()).collect();
-                    new_active_jobs = snapshot.jobs.clone();
-                    active_ok = true;
                 }
                 match serde_json::to_value(&snapshot) {
                     Ok(value) => state.cache.store_snapshot(key, value),
@@ -175,10 +158,6 @@ fn refresh_snapshots(state: &Arc<AppState>, settings: &Settings) -> Vec<String> 
         }
     }
     state.cache.refreshing_snapshots.store(false, Ordering::SeqCst);
-    // 只在活跃快照刷新成功时推进基线；失败时保持旧基线，下次成功再比较，避免漏发。
-    if active_ok {
-        notify_finished_jobs(state, settings, &new_active_jobs);
-    }
     active_jobs
 }
 
@@ -285,69 +264,31 @@ fn with_snapshot_hash(mut value: Value) -> Value {
     value
 }
 
-/// 订阅文件放在配置目录旁（数据目录），与缓存分开，缓存清理不会动它。
-fn subscription_path(state: &AppState) -> PathBuf {
-    state
-        .config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("email_subscriptions.json")
+fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn load_subscriptions(path: &Path) -> Vec<EmailSubscription> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<EmailSubscription>>(&text).ok())
-        .unwrap_or_default()
-}
-
-fn save_subscriptions(path: &Path, list: &[EmailSubscription]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, text).map_err(|e| format!("无法写入邮件订阅：{e}"))?;
-    fs::rename(&temp, path).map_err(|e| format!("无法替换邮件订阅：{e}"))
-}
-
-fn mask_email(address: &str) -> String {
-    match address.split_once('@') {
-        Some((local, domain)) => {
-            let first: String = local.chars().next().map(|c| c.to_string()).unwrap_or_default();
-            format!("{first}***@{domain}")
-        }
-        None => address.to_string(),
-    }
-}
-
-fn masked_subscriptions(list: &[EmailSubscription]) -> Value {
-    let items: Vec<Value> = list
+/// 从 24h 快照里挑出指定任务号且为终态的任务（浏览器通知请求只认这些，正文由服务器生成）。
+fn pick_finished_jobs(job_ids: &[String], recent: &[slurm::JobRow]) -> Vec<slurm::JobRow> {
+    job_ids
         .iter()
-        .map(|item| {
-            json!({
-                "email": mask_email(&item.email),
-                "keyword": item.keyword,
-                "created_at": item.created_at,
-            })
+        .filter_map(|id| {
+            recent
+                .iter()
+                .find(|row| &row.id == id && slurm::is_terminal_state(&row.state))
+                .cloned()
         })
-        .collect();
-    json!(items)
+        .collect()
 }
 
 fn email_status_json(state: &AppState, settings: &Settings) -> Value {
     let runtime = lock(&state.email_runtime);
-    let subscriptions = load_subscriptions(&subscription_path(state)).len();
     json!({
-        "enabled": settings.email.enabled,
-        "smtp_configured": !settings.email.smtp_host.trim().is_empty()
-            && !settings.email.smtp_user.trim().is_empty()
-            && !settings.email.smtp_password.is_empty(),
-        "subscriptions": subscriptions,
+        "smtp_configured": email::smtp_ready(&settings.email),
+        "smtp_user": settings.email.smtp_user,
+        "smtp_host": settings.email.smtp_host,
         "last_sent_at": runtime.last_sent_at,
         "last_error": runtime.last_error,
-        "last_check_at": runtime.last_check_at,
-        "last_finished_count": runtime.last_finished_count,
     })
 }
 
@@ -366,108 +307,31 @@ fn redact_settings(settings: &Settings) -> Value {
     value
 }
 
-/// 从上一轮活跃任务里找出已结束的任务：本轮活跃列表已消失，且 24h 快照里为终态。
-fn finished_jobs_between(
-    previous_active: &[slurm::JobRow],
-    new_active_ids: &std::collections::HashSet<String>,
-    recent: &[slurm::JobRow],
-) -> Vec<slurm::JobRow> {
-    previous_active
-        .iter()
-        .filter(|job| !new_active_ids.contains(&job.id))
-        .filter_map(|job| {
-            recent
-                .iter()
-                .find(|row| row.id == job.id && slurm::is_terminal_state(&row.state))
-                .cloned()
-        })
-        .collect()
-}
-
-/// 按订阅（邮箱 + 关键词）把结束任务分组；同一邮箱同一任务只发一次。
-fn recipients_for_jobs(
-    subscriptions: &[EmailSubscription],
-    finished: &[slurm::JobRow],
-) -> std::collections::BTreeMap<String, Vec<slurm::JobRow>> {
-    let mut by_email: std::collections::BTreeMap<String, Vec<slurm::JobRow>> =
-        std::collections::BTreeMap::new();
-    for subscription in subscriptions {
-        let keyword = subscription.keyword.trim().to_lowercase();
-        for job in finished {
-            if keyword.is_empty() || job.name.to_lowercase().contains(&keyword) {
-                let list = by_email.entry(subscription.email.clone()).or_default();
-                if !list.iter().any(|existing| existing.id == job.id) {
-                    list.push(job.clone());
-                }
+/// 管理员发件邮箱（SMTP）由服务器环境变量统一配置，网页界面不暴露、也不能修改。
+/// 变量：TYSON_SLURM_VIEWER_SMTP_HOST / _PORT / _SECURITY / _USER / _PASSWORD / _FROM。
+fn apply_smtp_env(settings: &mut Settings) {
+    let set = |target: &mut String, key: &str| {
+        if let Ok(value) = env::var(key) {
+            if !value.trim().is_empty() {
+                *target = value.trim().to_string();
             }
         }
-    }
-    by_email
-}
-
-/// 对比前后两轮活跃任务，找出刚结束的任务并按订阅发邮件（后台线程，不阻塞刷新）。
-fn notify_finished_jobs(state: &Arc<AppState>, settings: &Settings, new_active_jobs: &[slurm::JobRow]) {
-    let previous_active = {
-        let mut baseline = lock(&state.active_baseline);
-        let previous = std::mem::take(&mut *baseline);
-        *baseline = new_active_jobs.to_vec();
-        previous
     };
-    if previous_active.is_empty() || !settings.email.enabled {
-        return;
-    }
-    let new_ids: std::collections::HashSet<String> =
-        new_active_jobs.iter().map(|job| job.id.clone()).collect();
-    let recent: Vec<slurm::JobRow> = state
-        .cache
-        .latest_snapshot("24h")
-        .and_then(|entry| serde_json::from_value::<slurm::Snapshot>(entry.value).ok())
-        .map(|snapshot| snapshot.jobs)
-        .unwrap_or_default();
-    let finished = finished_jobs_between(&previous_active, &new_ids, &recent);
-    if finished.is_empty() {
-        return;
-    }
-    let subscriptions = load_subscriptions(&subscription_path(state));
-    if subscriptions.is_empty() {
-        return;
-    }
-    let by_email = recipients_for_jobs(&subscriptions, &finished);
-    if by_email.is_empty() {
-        return;
-    }
-    {
-        let mut runtime = lock(&state.email_runtime);
-        runtime.last_check_at = Some(
-            chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        );
-        runtime.last_finished_count = finished.len();
-    }
-    let email_settings = settings.email.clone();
-    let state_for_mail = Arc::clone(state);
-    thread::spawn(move || {
-        let mut sent = 0usize;
-        let mut errors: Vec<String> = Vec::new();
-        for (address, jobs) in by_email {
-            let infos: Vec<email::FinishedJobInfo> =
-                jobs.iter().map(email::FinishedJobInfo::from_row).collect();
-            match email::send_finished_jobs(&email_settings, &[address.clone()], &infos) {
-                Ok(()) => sent += 1,
-                Err(error) => errors.push(format!("{address}：{error}")),
-            }
+    set(&mut settings.email.smtp_host, "TYSON_SLURM_VIEWER_SMTP_HOST");
+    set(&mut settings.email.smtp_security, "TYSON_SLURM_VIEWER_SMTP_SECURITY");
+    set(&mut settings.email.smtp_user, "TYSON_SLURM_VIEWER_SMTP_USER");
+    if let Ok(value) = env::var("TYSON_SLURM_VIEWER_SMTP_PASSWORD") {
+        if !value.is_empty() {
+            settings.email.smtp_password = value;
         }
-        let mut runtime = lock(&state_for_mail.email_runtime);
-        if sent > 0 {
-            runtime.last_sent_at = Some(
-                chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            );
+    }
+    set(&mut settings.email.from, "TYSON_SLURM_VIEWER_SMTP_FROM");
+    if let Ok(port) = env::var("TYSON_SLURM_VIEWER_SMTP_PORT") {
+        if let Ok(parsed) = port.trim().parse::<u16>() {
+            settings.email.smtp_port = parsed;
         }
-        runtime.last_error = if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join("；"))
-        };
-    });
+    }
+    settings.email.normalize();
 }
 
 fn main() {
@@ -483,14 +347,9 @@ fn main() {
     let cache_interval =
         parse_interval(env::var("TYSON_SLURM_VIEWER_CACHE_INTERVAL").ok().as_deref());
 
-    let settings = load_settings(&config_path);
+    let mut settings = load_settings(&config_path);
+    apply_smtp_env(&mut settings);
     let cache = cache::Cache::new(resolve_cache_config(&settings, &config_path));
-    // 基线：重启后从磁盘缓存恢复上一轮活跃任务，停机期间结束的任务也能在首轮刷新后补发。
-    let initial_active: Vec<slurm::JobRow> = cache
-        .latest_snapshot("active")
-        .and_then(|entry| serde_json::from_value::<slurm::Snapshot>(entry.value).ok())
-        .map(|snapshot| snapshot.jobs)
-        .unwrap_or_default();
     let state = Arc::new(AppState {
         settings: Mutex::new(settings),
         config_path,
@@ -498,7 +357,6 @@ fn main() {
         cache,
         cache_interval,
         email_runtime: Mutex::new(EmailRuntime::default()),
-        active_baseline: Mutex::new(initial_active),
     });
 
     let listener = match TcpListener::bind(&bind) {
@@ -636,12 +494,8 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             next.identity = current.identity.clone();
             next.normalize();
             next.monitor = current.monitor.clone();
-            // SMTP 授权码不回传给浏览器；页面留空表示保持服务器上的原值。
-            if next.email.smtp_password.is_empty() {
-                next.email.smtp_password = current.email.smtp_password.clone();
-            }
-            next.email.to = current.email.to.clone();
-            next.email.keyword = current.email.keyword.clone();
+            // 管理员发件邮箱只由服务器部署配置（环境变量 / 服务器 settings.json）决定，页面不可修改。
+            next.email = current.email.clone();
             next.normalize();
             persist_settings(&state.config_path, &next)?;
             let mut guard = state
@@ -781,47 +635,12 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
 
         "get_monitor_status" => Ok(monitor_status(&current)),
 
-        "get_email_subscriptions" => Ok(json!({
-            "subscriptions": masked_subscriptions(&load_subscriptions(&subscription_path(state))),
-            "status": email_status_json(state, &current),
-        })),
-
         "get_email_status" => Ok(email_status_json(state, &current)),
 
-        "save_email_subscription" => {
-            let address = arg_str("email").trim().to_lowercase();
-            if !email::is_valid_email(&address) {
-                return Err("邮箱格式不正确。".to_string());
-            }
-            let keyword = arg_str("keyword").trim().to_string();
-            let path = subscription_path(state);
-            let mut list = load_subscriptions(&path);
-            if !list
-                .iter()
-                .any(|item| item.email == address && item.keyword == keyword)
-            {
-                list.push(EmailSubscription {
-                    email: address,
-                    keyword,
-                    created_at: chrono::Local::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                });
-            }
-            save_subscriptions(&path, &list)?;
-            Ok(json!({ "subscriptions": masked_subscriptions(&list) }))
-        }
-
-        "remove_email_subscription" => {
-            let address = arg_str("email").trim().to_lowercase();
-            let keyword = arg_str("keyword").trim().to_string();
-            let path = subscription_path(state);
-            let mut list = load_subscriptions(&path);
-            list.retain(|item| !(item.email == address && item.keyword == keyword));
-            save_subscriptions(&path, &list)?;
-            Ok(json!({ "subscriptions": masked_subscriptions(&list) }))
-        }
-
         "send_test_email" => {
+            if !email::smtp_ready(&current.email) {
+                return Err("管理员尚未配置发件邮箱（SMTP），请先填写并保存。".to_string());
+            }
             let text = arg_str("email");
             let to = if text.trim().is_empty() {
                 email::parse_recipients(&current.email.to)
@@ -847,9 +666,77 @@ fn dispatch(state: &Arc<AppState>, cmd: &str, args: &Value) -> Result<Value, Str
             let result = email::send_test(&current.email, &to);
             {
                 let mut runtime = lock(&state.email_runtime);
-                runtime.last_error = result.as_ref().err().cloned();
+                match &result {
+                    Ok(()) => {
+                        runtime.last_sent_at = Some(now_rfc3339());
+                        runtime.last_error = None;
+                    }
+                    Err(error) => runtime.last_error = Some(error.clone()),
+                }
             }
             result.map(|_| json!({ "ok": true }))
+        }
+
+        // 浏览器（客户端）定时扫描发现任务结束后调用：用管理员配置的统一发件邮箱给该用户发信。
+        // 只接受最近 24h 快照里确实处于终态的任务号，正文由服务器根据缓存数据生成。
+        "notify_job_finished" => {
+            let address = arg_str("email").trim().to_lowercase();
+            if !email::is_valid_email(&address) {
+                return Err("收件邮箱格式不正确。".to_string());
+            }
+            if !email::smtp_ready(&current.email) {
+                return Err("管理员尚未配置发件邮箱（SMTP）。".to_string());
+            }
+            let job_ids: Vec<String> = args
+                .get("jobIds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if job_ids.is_empty() {
+                return Err("没有需要通知的任务。".to_string());
+            }
+            let recent: Vec<slurm::JobRow> = state
+                .cache
+                .latest_snapshot("24h")
+                .and_then(|entry| serde_json::from_value::<slurm::Snapshot>(entry.value).ok())
+                .map(|snapshot| snapshot.jobs)
+                .unwrap_or_default();
+            let finished = pick_finished_jobs(&job_ids, &recent);
+            if finished.is_empty() {
+                return Err("这些任务不在最近 24 小时结束记录里（可能已过期或尚未入账）。".to_string());
+            }
+            {
+                let mut runtime = lock(&state.email_runtime);
+                let now = cache::now_secs();
+                if let Some(last) = runtime.last_notify_at {
+                    if now < last + 2 {
+                        return Err("邮件发送过于频繁，请稍后再试。".to_string());
+                    }
+                }
+                runtime.last_notify_at = Some(now);
+            }
+            let infos: Vec<email::FinishedJobInfo> = finished
+                .iter()
+                .map(email::FinishedJobInfo::from_row)
+                .collect();
+            let result = email::send_finished_jobs(&current.email, &[address], &infos);
+            {
+                let mut runtime = lock(&state.email_runtime);
+                match &result {
+                    Ok(()) => {
+                        runtime.last_sent_at = Some(now_rfc3339());
+                        runtime.last_error = None;
+                    }
+                    Err(error) => runtime.last_error = Some(error.clone()),
+                }
+            }
+            result.map(|_| json!({ "sent": infos.len() }))
         }
 
         "save_monitor_config" => {
@@ -1408,72 +1295,35 @@ mod tests {
     }
 
     #[test]
-    fn detects_finished_jobs_between_snapshots() {
-        let previous = vec![
-            job_row("100", "tyson-a", "RUNNING"),
-            job_row("101", "tyson-b", "RUNNING"),
-            job_row("102", "lyb-c", "PENDING"),
-        ];
-        let new_ids: std::collections::HashSet<String> =
-            ["101".to_string()].into_iter().collect();
+    fn picks_only_terminal_jobs_from_recent_snapshot() {
         let recent = vec![
             job_row("100", "tyson-a", "COMPLETED"),
-            job_row("102", "lyb-c", "FAILED"),
             job_row("101", "tyson-b", "RUNNING"),
+            job_row("102", "lyb-c", "FAILED"),
         ];
-        let finished = finished_jobs_between(&previous, &new_ids, &recent);
-        let ids: Vec<&str> = finished.iter().map(|job| job.id.as_str()).collect();
-        assert_eq!(ids, vec!["100", "102"]);
-        // 上一轮为空（刚启动、没有基线）时不误报
-        assert!(finished_jobs_between(&[], &new_ids, &recent).is_empty());
+        let ids: Vec<String> = ["100", "101", "102", "999"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let picked = pick_finished_jobs(&ids, &recent);
+        let got: Vec<&str> = picked.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(got, vec!["100", "102"]);
     }
 
     #[test]
-    fn groups_recipients_by_keyword_and_dedups() {
-        let finished = vec![
-            job_row("100", "tyson-rd-eval30", "COMPLETED"),
-            job_row("101", "lyb-m564", "COMPLETED"),
-        ];
-        let subscriptions = vec![
-            EmailSubscription {
-                email: "all@example.com".to_string(),
-                keyword: String::new(),
-                created_at: String::new(),
-            },
-            EmailSubscription {
-                email: "all@example.com".to_string(),
-                keyword: "tyson".to_string(),
-                created_at: String::new(),
-            },
-            EmailSubscription {
-                email: "rd@example.com".to_string(),
-                keyword: "tyson-rd".to_string(),
-                created_at: String::new(),
-            },
-            EmailSubscription {
-                email: "other@example.com".to_string(),
-                keyword: "nope".to_string(),
-                created_at: String::new(),
-            },
-        ];
-        let grouped = recipients_for_jobs(&subscriptions, &finished);
-        let all: Vec<&str> = grouped["all@example.com"]
-            .iter()
-            .map(|job| job.id.as_str())
-            .collect();
-        assert_eq!(all, vec!["100", "101"]);
-        let rd: Vec<&str> = grouped["rd@example.com"]
-            .iter()
-            .map(|job| job.id.as_str())
-            .collect();
-        assert_eq!(rd, vec!["100"]);
-        assert!(!grouped.contains_key("other@example.com"));
-    }
-
-    #[test]
-    fn masks_and_validates_subscription_emails() {
-        assert_eq!(mask_email("tjfbb@qq.com"), "t***@qq.com");
-        assert!(email::is_valid_email("tjfbb@qq.com"));
-        assert!(!email::is_valid_email("not-an-email"));
+    fn smtp_ready_requires_auth_for_tls() {
+        let mut settings = Settings::default();
+        settings.email.smtp_host = "smtp.qq.com".to_string();
+        settings.email.smtp_user = "me@qq.com".to_string();
+        settings.email.smtp_password = "auth-code".to_string();
+        settings.email.smtp_security = "ssl".to_string();
+        assert!(email::smtp_ready(&settings.email));
+        settings.email.smtp_password.clear();
+        assert!(!email::smtp_ready(&settings.email));
+        // 本地明文测试模式只要求服务器地址
+        settings.email.smtp_security = "none".to_string();
+        assert!(email::smtp_ready(&settings.email));
+        settings.email.smtp_host.clear();
+        assert!(!email::smtp_ready(&settings.email));
     }
 }

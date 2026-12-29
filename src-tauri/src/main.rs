@@ -3,12 +3,14 @@
 mod cache;
 mod config;
 mod email;
+mod email_service;
 mod monitor;
 mod slurm;
 mod usage;
 
 use cache::{Cache, CacheConfig, JobKind};
 use config::Settings;
+use email_service::EmailService;
 use monitor::{MonitorService, MonitorStatus};
 use slurm::{ClusterNode, HistoryRange, JobBundle, JobDetails, LogFollow, Snapshot};
 use std::collections::VecDeque;
@@ -21,6 +23,7 @@ use tauri::{Manager, State};
 struct AppState {
     settings: Arc<Mutex<Settings>>,
     monitor: MonitorService,
+    email: EmailService,
     cache: Arc<Cache>,
 }
 
@@ -203,6 +206,7 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Setti
     state.cache.reconfigure(cache_config(&settings));
     state.cache.invalidate_lists();
     state.monitor.notify_config_changed(false);
+    state.email.notify_config_changed();
     Ok(settings)
 }
 
@@ -460,6 +464,34 @@ async fn send_test_email(state: State<'_, AppState>, email: Option<String>) -> R
 }
 
 #[tauri::command]
+fn get_email_status(state: State<AppState>) -> serde_json::Value {
+    let smtp_configured = state
+        .settings
+        .lock()
+        .map(|settings| email::smtp_ready(&settings.email))
+        .unwrap_or(false);
+    let status = state.email.status();
+    let (smtp_user, smtp_host) = state
+        .settings
+        .lock()
+        .map(|settings| (settings.email.smtp_user.clone(), settings.email.smtp_host.clone()))
+        .unwrap_or_default();
+    serde_json::json!({
+        "smtp_configured": smtp_configured,
+        "smtp_user": smtp_user,
+        "smtp_host": smtp_host,
+        "last_sent_at": status.last_sent_at,
+        "last_error": status.last_error,
+        "last_scan_at": status.last_scan_at,
+        "last_result": status.last_result,
+        "active_total": status.active_total,
+        "active_matched": status.active_matched,
+        "last_finished": status.last_finished,
+        "next_scan_at": status.next_scan_at,
+    })
+}
+
+#[tauri::command]
 async fn fetch_available_nodes(
     state: State<'_, AppState>,
     force: Option<bool>,
@@ -541,9 +573,11 @@ fn main() {
             let cache = Arc::new(Cache::new(cache_config(&loaded)));
             let settings = Arc::new(Mutex::new(loaded));
             let monitor = MonitorService::start(app.handle().clone(), settings.clone());
+            let email = EmailService::start(settings.clone());
             app.manage(AppState {
                 settings,
                 monitor,
+                email,
                 cache,
             });
             setup_tray(app)?;
@@ -576,7 +610,8 @@ fn main() {
             set_monitor_enabled,
             run_monitor_now,
             send_test_notification,
-            send_test_email
+            send_test_email,
+            get_email_status
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tyson Slurm Viewer 失败");

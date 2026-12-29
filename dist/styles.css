@@ -1872,7 +1872,7 @@ button {
 }
 
 .timeline-axis-label {
-  width: 150px;
+  width: 178px;
   flex: none;
   padding-right: 8px;
   white-space: nowrap;
@@ -1883,7 +1883,7 @@ button {
 .timeline-axis-track {
   position: relative;
   flex: 1;
-  height: 18px;
+  height: 36px;
   min-width: 0;
 }
 
@@ -1896,7 +1896,7 @@ button {
 
 .timeline-now-label {
   position: absolute;
-  top: 0;
+  top: 17px;
   transform: translateX(-50%);
   color: #fca5a5;
   font-weight: 600;
@@ -1916,7 +1916,7 @@ button {
 }
 
 .timeline-row-label {
-  width: 150px;
+  width: 178px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1945,7 +1945,7 @@ button {
 .timeline-track {
   position: relative;
   flex: 1;
-  height: 32px;
+  height: 46px;
   min-width: 0;
   border: 1px solid var(--border-soft);
   border-radius: 7px;
@@ -2097,4 +2097,32 @@ button {
   color: var(--muted);
   font-size: 11.5px;
   line-height: 1.5;
+}
+
+.timeline-row-time {
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.email-admin-box {
+  margin-top: 12px;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.email-admin-box summary {
+  cursor: pointer;
+  color: #c8d8ec;
+  font-size: 12.5px;
+  font-weight: 650;
+  user-select: none;
+}
+
+.email-admin-box .form-grid {
+  margin-top: 10px;
 }

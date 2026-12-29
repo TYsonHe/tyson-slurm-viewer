@@ -5,11 +5,12 @@
 //! - 不引入 TLS 依赖，musl 交叉编译不受影响。
 
 use crate::config::EmailSettings;
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 /// 任务结束信息（桌面监控与网页版共用）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FinishedJobInfo {
     pub job_id: String,
     pub job_name: String,
@@ -41,6 +42,19 @@ pub fn parse_recipients(text: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// 发件邮箱是否已配置可用（SSL/STARTTLS 需要账号与授权码；none 只要求服务器）。
+pub fn smtp_ready(settings: &EmailSettings) -> bool {
+    if settings.smtp_host.trim().is_empty() {
+        return false;
+    }
+    match settings.smtp_security.as_str() {
+        "ssl" | "starttls" => {
+            !settings.smtp_user.trim().is_empty() && !settings.smtp_password.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// 简单邮箱格式校验（够用即可：有且只有一个 @，域名带点，无空白）。
@@ -357,6 +371,7 @@ mod tests {
             smtp_security: "none".to_string(),
             to: "to@example.com".to_string(),
             keyword: String::new(),
+            scan: "1m".to_string(),
         };
         send_mail(
             &settings,

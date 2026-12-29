@@ -29,17 +29,10 @@
     auto_refresh_seconds: 30,
     job_prefix: "",
   };
-  // 邮件提醒里“我的收件邮箱 / 关键词”按浏览器保存；SMTP 服务器配置是服务器全局的。
-  const EMAIL_LOCAL_KEYS = ["to", "keyword"];
-  const EMAIL_GLOBAL_KEYS = [
-    "enabled",
-    "smtp_host",
-    "smtp_port",
-    "smtp_security",
-    "smtp_user",
-    "smtp_password",
-    "from",
-  ];
+  // 邮件提醒里“我的收件邮箱 / 关键词 / 开关 / 定时扫描”按浏览器保存（localStorage）。
+  // 管理员统一发件邮箱（SMTP）由服务器环境变量配置，浏览器端不读取也不发送。
+  const EMAIL_LOCAL_KEYS = ["to", "keyword", "enabled", "scan"];
+  const DEFAULT_LOCAL_EMAIL = { to: "", keyword: "", enabled: false, scan: "1m" };
 
   function loadLocalSettings() {
     try {
@@ -109,54 +102,20 @@
         ...base,
         ...DEFAULT_LOCAL_SETTINGS,
         ...local,
-        email: { ...(base.email || {}), to: "", keyword: "", ...localEmail },
+        email: { ...(base.email || {}), ...DEFAULT_LOCAL_EMAIL, ...localEmail },
       };
     }
     if (cmd === "save_settings") {
       const incoming = (args && args.settings) || {};
-      const previousEmail = (loadLocalSettings().email) || {};
-      const incomingEmail = incoming.email || {};
       saveLocalSettings(incoming);
-      // 服务器只接收全局字段；UI 偏好不下发，避免一个人的设置覆盖其他人。
+      // 服务器只接收全局字段；UI 偏好（含我的邮件提醒）不下发，避免一个人的设置覆盖其他人。
       const base = await serverInvoke("get_settings");
       const serverSettings = { ...base };
       for (const key of ["host", "user", "port", "identity", "cache_dir", "cache_keep", "cache_max_mb", "monitor"]) {
         if (incoming[key] !== undefined) serverSettings[key] = incoming[key];
       }
-      const serverEmail = { ...(base.email || {}) };
-      for (const key of EMAIL_GLOBAL_KEYS) {
-        if (incomingEmail[key] !== undefined) serverEmail[key] = incomingEmail[key];
-      }
-      serverEmail.has_password =
-        Boolean(incomingEmail.smtp_password) || Boolean(serverEmail.has_password);
-      serverSettings.email = serverEmail;
+      // 管理员发件邮箱由服务器配置决定，这里保持服务器当前值不变。
       await serverInvoke("save_settings", { settings: serverSettings });
-      // 订阅同步：网页版由服务器按订阅发信（浏览器关闭也能收到）。
-      try {
-        const previousTo = (previousEmail.to || "").trim();
-        const previousKeyword = previousEmail.keyword || "";
-        const nextTo = (incomingEmail.to || "").trim();
-        const nextKeyword = incomingEmail.keyword || "";
-        if (previousTo && (previousTo !== nextTo || previousKeyword !== nextKeyword)) {
-          await serverInvoke("remove_email_subscription", {
-            email: previousTo,
-            keyword: previousKeyword,
-          });
-        }
-        if (incomingEmail.enabled && nextTo) {
-          await serverInvoke("save_email_subscription", {
-            email: nextTo,
-            keyword: nextKeyword,
-          });
-        } else if (nextTo) {
-          await serverInvoke("remove_email_subscription", {
-            email: nextTo,
-            keyword: nextKeyword,
-          });
-        }
-      } catch (_error) {
-        /* 订阅同步失败不阻塞设置保存，邮件状态里会显示错误 */
-      }
       const mergedLocal = loadLocalSettings();
       return {
         ...serverSettings,
@@ -164,8 +123,7 @@
         ...mergedLocal,
         email: {
           ...(serverSettings.email || {}),
-          to: "",
-          keyword: "",
+          ...DEFAULT_LOCAL_EMAIL,
           ...(mergedLocal.email || {}),
         },
       };
