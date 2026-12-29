@@ -833,14 +833,21 @@ button {
 
 .log-toolbar {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
+/* 按钮不收缩，工具条放不下时整行换行，避免把日志路径挤成竖排 */
+.log-toolbar .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .log-path-wrap {
   display: flex;
-  flex: 1;
+  flex: 1 1 100%;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 5px;
